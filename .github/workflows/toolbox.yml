@@ -1,0 +1,57 @@
+name: Toolbox checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  wheel-smoke:
+    name: Python ${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.12"
+
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build and install the wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/storca-venv"
+          "$RUNNER_TEMP/storca-venv/bin/python" -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheel" .
+          "$RUNNER_TEMP/storca-venv/bin/python" -m pip install "$RUNNER_TEMP"/wheel/storca-*.whl "pytest>=8"
+          "$RUNNER_TEMP/storca-venv/bin/python" -m pip check
+      - name: Run offline smoke checks from outside the checkout
+        env:
+          MPLBACKEND: Agg
+          MPLCONFIGDIR: ${{ runner.temp }}/storca-mpl
+        run: |
+          mkdir -p "$RUNNER_TEMP/storca-smoke"
+          cd "$RUNNER_TEMP/storca-smoke"
+          storca="$RUNNER_TEMP/storca-venv/bin/storca"
+          "$storca" --help
+          "$storca" doctor
+          "$storca" molecule CCO --output ethanol
+          test -s ethanol/molecule.json
+          "$storca" ir-check "$GITHUB_WORKSPACE/examples/ir-check/manifest.json" --output report.json
+          test -s report.json
+          "$storca" spectrum --help
+      - name: Test the installed package
+        env:
+          MPLBACKEND: Agg
+          MPLCONFIGDIR: ${{ runner.temp }}/storca-mpl
+        run: |
+          cd "$RUNNER_TEMP/storca-smoke"
+          "$RUNNER_TEMP/storca-venv/bin/python" -m pytest --import-mode=importlib -q \
+            "$GITHUB_WORKSPACE/tests"
