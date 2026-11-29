@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "spectrum": {
+    "path": "alpha.csv",
+    "sha256": "01b7ef0d8cf1b6dea0e07597d729c9ac60588a701af2d082e306dc7e3dffe2ca",
+    "wavenumber_column": "wavenumber_cm-1",
+    "value_column": "synthetic_alpha_cm-1",
+    "quantity": "napierian_absorption_coefficient_cm-1",
+    "source": "Analytic Gaussian for a synthetic numerical example"
+  },
+  "condition": {
+    "phase": "gas",
+    "composition": {
+      "synthetic": 1
+    },
+    "temperature_K": 298.15,
+    "pressure_bar": 1,
+    "measurement": {
+      "geometry": "gas-cell",
+      "path_length_mm": 10,
+      "apodization": "gaussian",
+      "resolution_cm_1": 4
+    }
+  }
+}

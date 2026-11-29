@@ -1,0 +1,75 @@
+{
+  "description": "Synthetic demonstration, with no molecule or experimental claim",
+  "masked_regions_cm-1": {
+    "illustrative_saturation": [
+      1185,
+      1210
+    ]
+  },
+  "observed": {
+    "condition": {
+      "composition": {
+        "analyte": 1.0
+      },
+      "measurement": {
+        "apodization": "gaussian",
+        "geometry": "gas-cell",
+        "path_length_mm": 1.0,
+        "resolution_cm_1": 2.0
+      },
+      "phase": "gas",
+      "pressure_bar": 1.0,
+      "schema_version": 1,
+      "temperature_K": 298.15
+    },
+    "spectrum": {
+      "path": "observed.csv",
+      "provenance": "Synthetic Gaussian samples for CLI demonstration only",
+      "quantity": "absorbance",
+      "sha256": "e35e32e0c53ff03b49bcfcd1bd9fa1f4429f3a703fba6579f1bbf73ba2e7c834",
+      "value_column": "synthetic_absorbance",
+      "wavenumber_column": "wavenumber_cm-1"
+    }
+  },
+  "predicted": {
+    "condition": {
+      "composition": {
+        "analyte": 1.0
+      },
+      "measurement": {
+        "apodization": "gaussian",
+        "geometry": "gas-cell",
+        "path_length_mm": 1.0,
+        "resolution_cm_1": 2.0
+      },
+      "phase": "gas",
+      "pressure_bar": 1.0,
+      "schema_version": 1,
+      "temperature_K": 298.15
+    },
+    "spectrum": {
+      "path": "predicted.csv",
+      "provenance": "Synthetic Gaussian samples for CLI demonstration only",
+      "quantity": "absorbance",
+      "sha256": "549d2b4e9176d1ade299420ad92a15a4b9c1e4af707c2956595ee89e9ddb9ccf",
+      "value_column": "synthetic_absorbance",
+      "wavenumber_column": "wavenumber_cm-1"
+    }
+  },
+  "prominent_band_tolerance_cm-1": 14,
+  "regions_cm-1": {
+    "aligned-band": [
+      660,
+      860
+    ],
+    "masked-band": [
+      1110,
+      1300
+    ],
+    "shifted-band": [
+      870,
+      1075
+    ]
+  },
+  "schema_version": 1
+}

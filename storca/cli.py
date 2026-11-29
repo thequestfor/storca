@@ -1,9 +1,9 @@
-"""Command-line interface for STORCA."""
+"""Command-line interface for the STORCA molecular toolbox."""
 
 from __future__ import annotations
 
-import importlib.util
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -15,16 +15,142 @@ import typer
 
 from .runs import create_run_directory, write_metadata
 from .workflow import run_optimization_and_frequency
-from src.orca_runner import _is_gnome_orca, find_xtb
+from src.orca_runner import find_orca, find_xtb
 
-app = typer.Typer(help="Reproducible ORCA calculation workflows.", no_args_is_help=True)
+app = typer.Typer(help="Molecule reports and infrared spectroscopy.", no_args_is_help=True)
 
 
-@app.command(name="direct-local-dft")
+@app.command()
+def doctor() -> None:
+    """Check the Python toolbox and locate optional chemistry executables."""
+    required_missing = []
+    for name, module in (("RDKit", "rdkit"), ("NumPy", "numpy"), ("Matplotlib", "matplotlib")):
+        if importlib.util.find_spec(module) is None:
+            required_missing.append(name)
+            typer.echo(f"Missing {name}")
+        else:
+            typer.echo(f"Ready   {name}")
+    for name, locate in (("ORCA", find_orca), ("xTB", find_xtb)):
+        try:
+            path = locate()
+        except RuntimeError as error:
+            typer.echo(f"Optional {name}: {error}")
+        else:
+            typer.echo(f"Found   {name}: {path}")
+    if required_missing:
+        raise typer.Exit(1)
+
+
+@app.command()
+def molecule(
+    smiles: Annotated[str, typer.Argument(help="Molecule as a SMILES string.")],
+    output: Annotated[Optional[Path], typer.Option(help="Directory for the report and structure files.")] = None,
+    lookup: Annotated[bool, typer.Option(help="Retrieve exact-identity PubChem information.")] = False,
+    partner: Annotated[Optional[str], typer.Option(help="Optional second SMILES for curated precedent matching.")] = None,
+) -> None:
+    """Describe a molecule, generate structure files, and show reaction precedents."""
+    from .molecule_report import build_molecule_report
+
+    try:
+        output_dir = output if output is not None else create_run_directory(Path("runs"), "molecule")
+        result = build_molecule_report(smiles, output_dir, lookup=lookup, partner=partner)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"Molecule: {result['description']['canonical_smiles']}")
+    typer.echo(result["description"]["description"])
+    for link in result["curated_spectral_links"]:
+        typer.echo(f"{link['technique']} reference ({link['source']['name']}): {link['url']}")
+    lookup_result = result["lookup"]
+    if lookup_result["status"] == "matched":
+        pubchem = lookup_result["record"]["pubchem"]
+        typer.echo(f"PubChem {pubchem['cid']}: {pubchem['title'] or pubchem['record_url']}")
+        for link in pubchem["spectral_links"]:
+            typer.echo(f"{link['technique']} reference: {link['url']}")
+    elif lookup:
+        typer.echo(f"PubChem lookup: {lookup_result['status']}")
+    for card in result["common_reactions"]["cards"]:
+        typer.echo(f"Reaction precedent: {card['precedent']['source']['title']}")
+    typer.echo(f"Report: {output_dir / 'molecule.json'}")
+
+
+@app.command(name="ir-check")
+def ir_check(
+    manifest: Annotated[Path, typer.Argument(help="IR comparison manifest JSON.")],
+    prediction: Annotated[Optional[Path], typer.Option(help="Use a spectrum-report.json or render.json for the predicted trace.")] = None,
+    relative_shape: Annotated[bool, typer.Option(help="Normalize absorbance or relative traces for shape comparison only.")] = False,
+    output: Annotated[Path, typer.Option(help="Destination for the comparison JSON.")] = Path("ir-report.json"),
+) -> None:
+    """Compare declared peak regions of a candidate and measured IR trace."""
+    from .ir_report import write_ir_report
+
+    try:
+        report = write_ir_report(manifest, output, prediction_report=prediction, relative_shape=relative_shape)
+    except (OSError, ValueError) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"Conditions: {report['conditions']['status']}")
+    for envelope in report["envelopes"]:
+        comparison = envelope["comparison"]
+        typer.echo(f"{envelope['label']}: {comparison['status']} ({comparison['reason']})")
+    typer.echo(f"IR comparison: {output}")
+
+
+@app.command(name="ir-render")
+def ir_render(
+    manifest: Annotated[Path, typer.Argument(help="Physical spectrum and measurement settings JSON.")],
+    output: Annotated[Path, typer.Option(help="Directory for the rendered trace and evidence.")] = Path("ir-render"),
+) -> None:
+    """Render a retained physical IR trace as transmission or ATR."""
+    from .ir_render import write_ir_render
+
+    try:
+        report = write_ir_render(manifest, output)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"Physical IR rendering: {report['status']}")
+    typer.echo(f"Render report: {output / 'render.json'}")
+
+
+@app.command(name="ir-evaluate-physical")
+def ir_evaluate_physical(
+    manifest: Annotated[Path, typer.Argument(help="Absolute absorption comparison manifest JSON.")],
+    prediction: Annotated[Optional[Path], typer.Option(help="Use the intrinsic coefficient from spectrum-report.json.")] = None,
+    output: Annotated[Path, typer.Option(help="Destination for the absolute coefficient comparison.")] = Path("physical-ir-report.json"),
+) -> None:
+    """Compare absolute sample absorption coefficients without fitting."""
+    from .ir_evaluation import write_evaluation
+
+    try:
+        report = write_evaluation(manifest, output, prediction_report=prediction)
+    except (KeyError, TypeError, OSError, ValueError, RuntimeError) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"Physical IR comparison: {report['status']}")
+    typer.echo(f"Report: {output}")
+
+
+def _report_spectrum_products(run_dir: Path, result: dict) -> None:
+    from .ir_product import write_spectrum_products
+
+    report = write_spectrum_products(run_dir, result)
+    typer.echo(f"Spectrum scope: {report['scope'].replace('_', ' ')}")
+    typer.echo(f"Spectrum report: {run_dir / 'spectrum-report.json'}")
+    physical = report["physical"]
+    if "intrinsic_trace" in physical:
+        typer.echo(f"Absorption coefficient: {run_dir / physical['intrinsic_trace']['spectrum']['path']}")
+    if report["scope"] == "condition_modeled_local_environments":
+        evidence = report["evidence"]
+        if evidence["environment_convergence"]:
+            typer.echo(f"Environment convergence: {evidence['environment_convergence']}")
+    if "measured_trace" in physical:
+        typer.echo(f"Modeled absorbance: {run_dir / physical['measured_trace']['spectrum']['path']}")
+
+
+@app.command(name="direct-local-dft", hidden=True)
 def direct_local_dft(
     run_dir: Annotated[Path, typer.Option(help="Existing six-representative spectrum run.")],
     nist_reference: Annotated[Optional[Path], typer.Option(help="Condition-compatible NIST/reference spectrum CSV.")] = None,
     baseline_spectrum: Annotated[Optional[Path], typer.Option(help="Existing isolated-cluster baseline CSV.")] = None,
+    reference_condition: Annotated[Optional[Path], typer.Option(help="Reference intrinsic condition JSON.")] = None,
+    baseline_condition: Annotated[Optional[Path], typer.Option(help="Baseline intrinsic condition JSON.")] = None,
     maximum_invocations: Annotated[int, typer.Option(min=1, help="Hard cap for additional ORCA gradient processes.")] = 24,
     cores: Annotated[int, typer.Option(min=1, help="Cores per ORCA gradient invocation.")] = 8,
     execute: Annotated[bool, typer.Option(help="Execute approved ORCA jobs; otherwise write only the fail-closed plan.")] = False,
@@ -38,10 +164,15 @@ def direct_local_dft(
     if not conformers_path.is_file():
         raise typer.BadParameter(f"Environment conformers not found: {conformers_path}")
     if execute:
+        from .spectroscopy_runtime import gradient_runtime
+
         result = run_six_representative_direct_local_dft(
             run_dir, maximum_additional_orca_invocations=maximum_invocations,
             ncores=cores, nist_reference_csv=nist_reference,
             baseline_spectrum_csv=baseline_spectrum,
+            reference_condition=json.loads(reference_condition.read_text()) if reference_condition else None,
+            baseline_condition=json.loads(baseline_condition.read_text()) if baseline_condition else None,
+            campaign_runtime=gradient_runtime(run_dir, "direct-local-dft", maximum_invocations, cores),
         )
     else:
         result = plan_six_representative_direct_local_dft(
@@ -55,7 +186,7 @@ def direct_local_dft(
     typer.echo(f"Artifact: {result.get('artifact', '')}")
 
 
-@app.command(name="spectroscopy-gate-status")
+@app.command(name="spectroscopy-gate-status", hidden=True)
 def spectroscopy_gate_status(
     run_dir: Annotated[Path, typer.Option(help="Spectrum run containing retained gate artifacts.")],
 ) -> None:
@@ -67,7 +198,7 @@ def spectroscopy_gate_status(
     typer.echo(f"Artifact: {result['artifact']}")
 
 
-@app.command(name="bulk-methanol-box")
+@app.command(name="bulk-methanol-box", hidden=True)
 def bulk_methanol_box(
     output_dir: Annotated[Path, typer.Option(help="Directory for the periodic-box artifacts.")],
     molecules: Annotated[int, typer.Option(min=1)] = 216,
@@ -82,19 +213,6 @@ def bulk_methanol_box(
         seed=seed,
     )
     typer.echo(f"Periodic box: {result['artifact']}")
-
-
-@app.command(name="sunlight-spectrum-fetch")
-def sunlight_spectrum_fetch(
-    output: Annotated[Path, typer.Option(help="Destination for normalized ASTM G173 AM1.5 global-tilt CSV.")] = Path("references/astm-g173-am15g.csv"),
-) -> None:
-    """Fetch and retain STORCA's default terrestrial AM1.5 reference spectrum."""
-    from .sunlight import fetch_default_am15g
-    try:
-        path = fetch_default_am15g(output)
-    except Exception as error:
-        raise typer.BadParameter(str(error)) from error
-    typer.echo(f"Fetched AM1.5 global-tilt spectrum: {path}")
 
 
 def _input_xyz(
@@ -112,7 +230,7 @@ def _input_xyz(
     try:
         from src.molecule_tools import sanitize_smiles, smiles_to_xyz
     except ImportError as error:
-        raise typer.BadParameter("SMILES input requires RDKit. Install storca[chemistry].") from error
+        raise typer.BadParameter("SMILES input requires RDKit. Reinstall STORCA to restore its Python dependencies.") from error
     canonical_smiles = sanitize_smiles(smiles or "")
     target = run_dir / "input.xyz"
     smiles_to_xyz(canonical_smiles, target)
@@ -167,48 +285,6 @@ def run(
 
 
 @app.command()
-def doctor(
-    rmg_env: Annotated[
-        Optional[str],
-        typer.Option(help="Conda RMG/Arkane environment, matching stability --rmg-env."),
-    ] = None,
-) -> None:
-    """Report availability of external programs and optional Python packages."""
-    orca = os.environ.get("STORCA_ORCA_BIN") or shutil.which("orca")
-    if orca and _is_gnome_orca(Path(orca)):
-        typer.echo(f"WRONG   ORCA ({orca}; this is GNOME Orca, not quantum-chemistry ORCA)")
-        orca = None
-    else:
-        typer.echo(f"{'OK' if orca else 'MISSING':7} ORCA{f' ({orca})' if orca else ''}")
-    try:
-        xtb = find_xtb()
-    except RuntimeError:
-        xtb = None
-    checks = {
-        "xTB": xtb,
-        "Open Babel": shutil.which("obabel"),
-        "MESS": shutil.which("mess"),
-    }
-    for name, executable in checks.items():
-        typer.echo(f"{'OK' if executable else 'MISSING':7} {name}{f' ({executable})' if executable else ''}")
-    if rmg_env:
-        from .rmg_compare import rmg_version
-        rmg = rmg_version(rmg_env)
-        if rmg["returncode"] == 0:
-            typer.echo(f"OK      RMG (conda env {rmg_env}; RMG-Py {rmg['version']})")
-        else:
-            typer.echo(
-                f"MISSING RMG (conda env {rmg_env}; {rmg['stderr'] or 'rmgpy import failed'})"
-            )
-    else:
-        executable = shutil.which("rmg.py")
-        typer.echo(f"{'OK' if executable else 'MISSING':7} RMG{f' ({executable})' if executable else ''}")
-    for name, module in {"RDKit": "rdkit", "Open Babel Python": "openbabel"}.items():
-        found = importlib.util.find_spec(module) is not None
-        typer.echo(f"{'OK' if found else 'MISSING':7} {name}")
-
-
-@app.command()
 def describe(
     smiles: Annotated[str, typer.Option(help="SMILES input.")],
     json_output: Annotated[Optional[Path], typer.Option(help="Optional machine-readable description JSON.")] = None,
@@ -218,7 +294,7 @@ def describe(
         from .describe import describe_smiles, description_lines
         result = describe_smiles(smiles)
     except ImportError as error:
-        raise typer.BadParameter("Molecule descriptions require RDKit. Install storca[chemistry].") from error
+        raise typer.BadParameter("Molecule descriptions require RDKit. Reinstall STORCA to restore its Python dependencies.") from error
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
     for line in description_lines(result):
@@ -280,115 +356,91 @@ def enrich(
 
 
 @app.command()
-def plausibility(
-    smiles: Annotated[str, typer.Option(help="Proposed molecular SMILES.")],
-    output_dir: Annotated[Path, typer.Option(help="Parent directory for the persistence dossier.")] = Path("runs"),
-    name: Annotated[Optional[str], typer.Option(help="Name used for the dossier directory.")] = None,
-    charge: Annotated[int, typer.Option()] = 0,
-    multiplicity: Annotated[int, typer.Option(min=1)] = 1,
-    temperature: Annotated[float, typer.Option(min=1.0)] = 298.15,
-    pressure: Annotated[float, typer.Option(min=0.001)] = 1.0,
-    atmosphere: Annotated[str, typer.Option()] = "air",
-    phase: Annotated[str, typer.Option()] = "ordinary condensed-phase handling",
-    persistence_target: Annotated[str, typer.Option()] = "at least 24 hours",
-    with_rmg: Annotated[bool, typer.Option(help="Run a bounded RMG pathway screen and attach evidence.")] = False,
-    rmg_env: Annotated[Optional[str], typer.Option(help="Conda RMG environment, e.g. rmg_env.")] = None,
-    rmg_walltime: Annotated[str, typer.Option(help="RMG wall time as DD:HH:MM:SS.")] = "00:00:10:00",
-    rmg_max_processes: Annotated[int, typer.Option(min=1)] = 1,
-    rmg_max_iterations: Annotated[int, typer.Option(min=1)] = 100,
-    rmg_max_edge_species: Annotated[int, typer.Option(min=1)] = 250,
-) -> None:
-    """Create an evidence-first persistence dossier; no optimizer-only verdict."""
-    from .plausibility import attach_rmg_evidence, create_plausibility_dossier, write_plausibility_dossier
-
-    run_dir = create_run_directory(output_dir, name or "plausibility")
-    try:
-        dossier = create_plausibility_dossier(
-            smiles, charge=charge, multiplicity=multiplicity,
-            conditions={"temperature_K": temperature, "pressure_bar": pressure,
-                        "atmosphere": atmosphere, "phase": phase,
-                        "persistence_target": persistence_target},
-        )
-        if with_rmg:
-            from .stability import collect_rmg_evidence
-            evidence = collect_rmg_evidence(
-                dossier["species"]["canonical_smiles"], run_dir, rmg_env=rmg_env,
-                temperature=temperature, pressure=pressure, rmg_walltime=rmg_walltime,
-                rmg_max_processes=rmg_max_processes, rmg_max_iterations=rmg_max_iterations,
-                rmg_max_edge_species=rmg_max_edge_species, requested_phase=phase,
-            )
-            attach_rmg_evidence(dossier, evidence)
-    except (ImportError, ValueError) as error:
-        raise typer.BadParameter(str(error)) from error
-    report = write_plausibility_dossier(run_dir / "plausibility.json", dossier)
-    write_metadata(run_dir, workflow="molecular_persistence_dossier", smiles=dossier["species"]["canonical_smiles"],
-                   conditions=dossier["conditions"], persistence_category="insufficient_evidence", status="completed")
-    typer.echo("Persistence category: insufficient_evidence")
-    typer.echo("No ORCA evidence has been run yet; this dossier cannot establish persistence.")
-    typer.echo(f"Dossier: {report}")
-
-
-@app.command()
 def spectrum(
     smiles: Annotated[str, typer.Option(help="SMILES input.")],
-    output_dir: Annotated[Path, typer.Option(help="Parent directory for spectrum runs.")] = Path("runs"),
-    name: Annotated[Optional[str], typer.Option(help="Name used for the run directory.")] = None,
-    charge: Annotated[int, typer.Option(help="Molecular charge.")] = 0,
-    multiplicity: Annotated[int, typer.Option(help="Spin multiplicity.")] = 1,
-    cores: Annotated[int, typer.Option(min=1, help="ORCA CPU cores.")] = 1,
-    temperature: Annotated[float, typer.Option(min=1.0, help="Boltzmann temperature in K.")] = 298.15,
-    pressure: Annotated[Optional[float], typer.Option(min=0.000001, help="Sample pressure in bar when known.")] = None,
-    conformer_engine: Annotated[str, typer.Option(help="Conformer engine: goat (recommended) or rdkit.")] = "goat",
-    initial_conformers: Annotated[int, typer.Option(min=1, help="RDKit conformers to generate in fallback mode.")] = 20,
-    max_conformers: Annotated[int, typer.Option(min=1, help="Maximum conformers sent to ORCA frequencies.")] = 10,
-    goat_population: Annotated[float, typer.Option(min=0.01, max=1.0, help="Cumulative GOAT population to retain.")] = 0.95,
-    scale_factor: Annotated[Optional[float], typer.Option(min=0.1, max=1.2, help="Harmonic scale-factor override; otherwise use --method-profile.")] = None,
-    method_profile: Annotated[str, typer.Option(help="Named harmonic method/scale-factor profile.")] = "b3lyp-def2-svp",
-    fwhm: Annotated[float, typer.Option(min=1.0, help="Gaussian band width (FWHM) in cm^-1.")] = 15.0,
-    spectrum_model: Annotated[str, typer.Option(help="Spectrum model: raw, practical, or experimental FTIR.")] = "raw",
-    spectrum_style: Annotated[str, typer.Option(help="Display: transmittance, absorbance, or relative.")] = "transmittance",
-    max_absorbance: Annotated[float, typer.Option(min=0.01, help="Deepest plotted absorbance for transmittance display.")] = 1.0,
-    phase: Annotated[str, typer.Option(help="Sample phase for experimental model: gas, solution, liquid, or solid.")] = "liquid",
-    measurement: Annotated[str, typer.Option(help="Measurement for experimental model: auto, ATR, transmission, or gas-cell.")] = "auto",
-    solvent: Annotated[Optional[str], typer.Option(help="Solvent identity, or 'neat' for a pure liquid.")] = None,
-    composition: Annotated[Optional[str], typer.Option(help="JSON mapping of component identities to nonnegative fractions.")] = None,
-    concentration: Annotated[Optional[float], typer.Option(min=0.000001, help="Analyte concentration in mol/L when known.")] = None,
-    path_length: Annotated[Optional[float], typer.Option(min=0.000001, help="Transmission or gas-cell path length in mm.")] = None,
-    atr_crystal: Annotated[Optional[str], typer.Option(help="ATR crystal material when known.")] = None,
-    atr_incidence_angle: Annotated[Optional[float], typer.Option(min=0.1, max=89.9, help="ATR incidence angle in degrees.")] = None,
-    sample_refractive_index: Annotated[Optional[float], typer.Option(min=0.000001, help="Sample refractive index for ATR rendering when known.")] = None,
-    instrument_resolution: Annotated[float, typer.Option(min=0.1, help="Nominal FTIR resolution in cm^-1.")] = 4.0,
-    apodization: Annotated[str, typer.Option(help="Instrument line shape: gaussian, triangular, or happ-genzel.")] = "happ-genzel",
-    residual_fwhm: Annotated[Optional[float], typer.Option(min=0.1, help="Residual physical linewidth; defaults by phase.")] = None,
-    fidelity: Annotated[str, typer.Option(help="Experimental fidelity: fast, auto, or balanced.")] = "auto",
-    max_clusters: Annotated[int, typer.Option(min=1, help="Maximum sampled environments sent to ORCA.")] = 7,
-    cluster_energy_window: Annotated[float, typer.Option(min=0.1, help="Deprecated legacy force-field screening setting; retained for CLI compatibility.")] = 5.0,
-    max_orca_jobs: Annotated[int, typer.Option(min=1, help="Hard cap across monomer and cluster frequency jobs.")] = 12,
-    local_mode_orca_invocations: Annotated[int, typer.Option(min=0, help="Additional explicit hard cap for ORCA local-mode gradient process invocations; zero disables fallback execution.")] = 0,
-    dry_run: Annotated[bool, typer.Option(help="Write and print the adaptive calculation plan without running ORCA.")] = False,
+    output_dir: Annotated[Path, typer.Option(rich_help_panel="Compute and outputs", help="Parent directory for spectrum runs.")] = Path("runs"),
+    name: Annotated[Optional[str], typer.Option(rich_help_panel="Compute and outputs", help="Name used for the run directory.")] = None,
+    charge: Annotated[Optional[int], typer.Option(rich_help_panel="Advanced model settings", help="Charge of the SMILES, inferred if omitted.")] = None,
+    multiplicity: Annotated[Optional[int], typer.Option(rich_help_panel="Advanced model settings", min=1, help="Spin multiplicity for open-shell species.")] = None,
+    cores: Annotated[int, typer.Option(rich_help_panel="Compute and outputs", min=1, help="ORCA CPU cores.")] = 1,
+    temperature: Annotated[float, typer.Option(rich_help_panel="Sample and measurement", min=1.0, help="Boltzmann temperature in K.")] = 298.15,
+    pressure: Annotated[Optional[float], typer.Option(rich_help_panel="Sample and measurement", min=0.000001, help="Sample pressure in bar when known.")] = None,
+    conformer_engine: Annotated[str, typer.Option(rich_help_panel="Advanced model settings", help="Conformer engine: goat (recommended) or rdkit.")] = "goat",
+    initial_conformers: Annotated[int, typer.Option(rich_help_panel="Compute and outputs", min=1, help="RDKit conformers to generate in fallback mode.")] = 20,
+    max_conformers: Annotated[int, typer.Option(rich_help_panel="Compute and outputs", min=1, help="Maximum conformers sent to ORCA frequencies.")] = 10,
+    goat_population: Annotated[float, typer.Option(rich_help_panel="Advanced model settings", min=0.01, max=1.0, help="Cumulative GOAT population to retain.")] = 0.95,
+    scale_factor: Annotated[Optional[float], typer.Option(rich_help_panel="Advanced model settings", min=0.1, max=1.2, help="Harmonic scale-factor override; otherwise use --method-profile.")] = None,
+    method_profile: Annotated[str, typer.Option(rich_help_panel="Advanced model settings", help="Named harmonic method/scale-factor profile.")] = "b3lyp-def2-svp",
+    fwhm: Annotated[float, typer.Option(rich_help_panel="Advanced model settings", min=1.0, help="Gaussian band width (FWHM) in cm^-1.")] = 15.0,
+    spectrum_model: Annotated[Optional[str], typer.Option(rich_help_panel="Advanced model settings", help="Expert override: raw, practical, or experimental.")] = None,
+    spectrum_style: Annotated[str, typer.Option(rich_help_panel="Advanced model settings", help="Relative intensity or legacy normalized absorbance/transmittance display.")] = "relative",
+    max_absorbance: Annotated[float, typer.Option(rich_help_panel="Advanced model settings", min=0.01, help="Deepest plotted absorbance for transmittance display.")] = 1.0,
+    phase: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="Set sample phase to request condition modeling: gas, solution, liquid, or solid.")] = None,
+    measurement: Annotated[str, typer.Option(rich_help_panel="Sample and measurement", help="Measurement for experimental model: auto, ATR, transmission, or gas-cell.")] = "auto",
+    solvent: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="Solvent identity, or 'neat' for a pure liquid.")] = None,
+    composition: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="JSON mapping of component identities to nonnegative fractions.")] = None,
+    concentration: Annotated[Optional[float], typer.Option(rich_help_panel="Sample and measurement", min=0.000001, help="Analyte concentration in mol/L when known.")] = None,
+    path_length: Annotated[Optional[float], typer.Option(rich_help_panel="Sample and measurement", min=0.000001, help="Transmission or gas-cell path length in mm.")] = None,
+    atr_crystal: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="ATR crystal material when known.")] = None,
+    atr_incidence_angle: Annotated[Optional[float], typer.Option(rich_help_panel="Sample and measurement", min=0.1, max=89.9, help="ATR incidence angle in degrees.")] = None,
+    sample_refractive_index: Annotated[Optional[float], typer.Option(rich_help_panel="Sample and measurement", min=0.000001, help="Sample refractive index for ATR rendering when known.")] = None,
+    instrument_resolution: Annotated[float, typer.Option(rich_help_panel="Sample and measurement", min=0.1, help="Nominal FTIR resolution in cm^-1.")] = 4.0,
+    apodization: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="Instrument line shape: gaussian, triangular, or happ-genzel.")] = None,
+    residual_fwhm: Annotated[Optional[float], typer.Option(rich_help_panel="Advanced model settings", min=0.1, help="Residual physical linewidth; defaults by phase.")] = None,
+    fidelity: Annotated[str, typer.Option(rich_help_panel="Compute and outputs", help="Experimental fidelity: fast, auto, or balanced.")] = "auto",
+    max_clusters: Annotated[int, typer.Option(rich_help_panel="Compute and outputs", min=1, help="Maximum sampled environments sent to ORCA.")] = 7,
+    cluster_energy_window: Annotated[float, typer.Option(rich_help_panel="Advanced model settings", min=0.1, help="Deprecated legacy force-field screening setting; retained for CLI compatibility.")] = 5.0,
+    max_orca_jobs: Annotated[int, typer.Option(rich_help_panel="Compute and outputs", min=1, help="Hard cap across monomer and cluster frequency jobs.")] = 12,
+    local_mode_orca_invocations: Annotated[int, typer.Option(rich_help_panel="Compute and outputs", min=0, help="Additional explicit hard cap for ORCA local-mode gradient process invocations; zero disables fallback execution.")] = 0,
+    dry_run: Annotated[bool, typer.Option(rich_help_panel="Compute and outputs", help="Write and print the adaptive calculation plan without running ORCA.")] = False,
 ) -> None:
-    """Predict a conformer-weighted IR spectrum from a SMILES string."""
-    if multiplicity < 1:
-        raise typer.BadParameter("Multiplicity must be at least 1.")
+    """Compute harmonic IR from a SMILES, with optional sample conditions."""
+    wants_conditions = phase is not None or any(value is not None for value in (
+        pressure, solvent, composition, concentration, path_length, atr_crystal,
+        atr_incidence_angle, sample_refractive_index,
+    )) or measurement != "auto"
+    if phase is None and wants_conditions and spectrum_model != "experimental":
+        raise typer.BadParameter("Declare --phase when supplying sample or measurement settings.")
+    spectrum_model = (spectrum_model or ("experimental" if wants_conditions else "raw")).lower()
+    phase = (phase or ("liquid" if spectrum_model == "experimental" else "gas")).lower()
+    apodization = (apodization or ("gaussian" if phase == "gas" and concentration is not None
+                                   else "happ-genzel")).lower()
+    if phase not in {"gas", "solution", "liquid", "solid"}:
+        raise typer.BadParameter("Phase must be gas, solution, liquid, or solid.")
     try:
         from src.molecule_tools import sanitize_smiles, smiles_to_conformers, smiles_to_xyz
         from .methods import harmonic_method_profile, resolve_scale_factor
         from .spectrum import run_goat_search, run_ir_spectrum
     except ImportError as error:
-        raise typer.BadParameter("Spectrum calculations require RDKit. Install storca[chemistry].") from error
+        raise typer.BadParameter("Spectrum calculations require RDKit. Reinstall STORCA to restore its Python dependencies.") from error
 
     run_dir = create_run_directory(output_dir, name or "spectrum")
     try:
         profile = harmonic_method_profile(method_profile)
         resolved_scale_factor, scale_factor_source = resolve_scale_factor(method_profile, scale_factor)
         canonical_smiles = sanitize_smiles(smiles)
+        from rdkit import Chem
+        molecule = Chem.MolFromSmiles(canonical_smiles)
+        if len(Chem.GetMolFrags(molecule)) != 1:
+            raise typer.BadParameter("Spectrum requires one connected species. Run molecule to describe mixtures.")
+        graph_charge = Chem.GetFormalCharge(molecule)
+        if charge is not None and charge != graph_charge:
+            raise typer.BadParameter("Charge disagrees with the SMILES. Specify the intended ion in the SMILES.")
+        charge = graph_charge
+        electrons = sum(atom.GetAtomicNum() for atom in Chem.AddHs(molecule).GetAtoms()) - charge
+        radical = any(atom.GetNumRadicalElectrons() for atom in molecule.GetAtoms())
+        if multiplicity is None and (radical or electrons % 2):
+            raise typer.BadParameter("Specify --multiplicity for an open-shell species.")
+        multiplicity = 1 if multiplicity is None else multiplicity
+        if (electrons - (multiplicity - 1)) % 2 or not 1 <= multiplicity <= electrons + 1:
+            raise typer.BadParameter("Multiplicity is incompatible with the molecular electron count.")
         try:
             composition_map = json.loads(composition) if composition else {}
         except json.JSONDecodeError as error:
             raise typer.BadParameter("--composition must be a JSON object") from error
         if not isinstance(composition_map, dict):
             raise typer.BadParameter("--composition must be a JSON object")
-        if not composition_map and phase.lower() == "liquid":
+        if not composition_map and phase in {"gas", "liquid"}:
             composition_map = {canonical_smiles: 1.0}
         resolved_solvent = solvent or ("neat" if phase.lower() == "liquid" else None)
         experimental_condition_details = {
@@ -404,7 +456,6 @@ def spectrum(
         engine = conformer_engine.lower()
         if engine not in {"goat", "rdkit"}:
             raise typer.BadParameter("Conformer engine must be 'goat' or 'rdkit'.")
-        spectrum_model = spectrum_model.lower()
         if spectrum_model not in {"raw", "practical", "experimental"}:
             raise typer.BadParameter("spectrum_model must be 'raw', 'practical', or 'experimental'.")
         if spectrum_model == "experimental":
@@ -439,7 +490,8 @@ def spectrum(
         )
         requested_clusters = (
             spectrum_model == "experimental" and fidelity in {"auto", "balanced"}
-            and cluster_plan["eligible"]
+            and phase == "liquid" and resolved_solvent == "neat"
+            and set(composition_map) == {canonical_smiles} and cluster_plan["eligible"]
         )
         orca_allocation = allocate_orca_budget(
             fidelity=fidelity, max_conformers=max_conformers,
@@ -451,6 +503,9 @@ def spectrum(
         plan = {
             "schema_version": 1,
             "smiles": canonical_smiles,
+            "charge": charge,
+            "multiplicity": multiplicity,
+            "phase": phase if spectrum_model == "experimental" else "unspecified",
             "spectrum_model": spectrum_model,
             "fidelity": fidelity,
             "experimental_condition_details": experimental_condition_details,
@@ -701,11 +756,14 @@ def spectrum(
                 )
                 if local_mode_orca_invocations > 0:
                     from .environment_local_modes import run_environment_local_mode_fallbacks
+                    from .spectroscopy_runtime import gradient_runtime
+
                     local_modes = run_environment_local_mode_fallbacks(
                         run_dir,
                         maximum_orca_invocations=local_mode_orca_invocations,
                         ncores=cores, method_keywords=profile["orca_keywords"],
                         progress=typer.echo,
+                        campaign_runtime=gradient_runtime(run_dir, "local-mode-fallback", local_mode_orca_invocations, cores),
                     )
                     result["environment_local_modes"] = local_modes.get("artifact")
                     write_metadata(
@@ -734,6 +792,10 @@ def spectrum(
                 write_metadata(run_dir, cluster_calculation_status="failed_fallback_to_monomer",
                                cluster_calculation_error=str(error), status="completed")
                 typer.echo(f"Dimer calculations incomplete; retaining monomer spectrum ({error})", err=True)
+        _report_spectrum_products(run_dir, result)
+    except (ValueError, OSError) as error:
+        typer.echo(f"Run directory retained for diagnosis: {run_dir}", err=True)
+        raise typer.BadParameter(str(error)) from error
     except Exception:
         typer.echo(f"Run directory retained for diagnosis: {run_dir}", err=True)
         raise
@@ -790,6 +852,10 @@ def spectrum_extend_environments(
             "bootstrap_precision_pass"
         ),
     )
+    if (run_dir / "spectrum.csv").is_file() and (run_dir / "spectrum.png").is_file():
+        _report_spectrum_products(run_dir, {
+            "spectrum_csv": run_dir / "spectrum.csv", "spectrum_png": run_dir / "spectrum.png",
+        })
     typer.echo(f"xTB extension status: {result['status']}")
     typer.echo(f"Candidates evaluated: {result['final_candidates']}")
     typer.echo(f"Artifact: {result['artifact']}")
@@ -853,40 +919,9 @@ def spectrum_resume(
         local_mode_orca_invocations=local_mode_orca_invocations,
         progress=typer.echo,
     )
+    _report_spectrum_products(run_dir, result)
     typer.echo(f"Spectrum CSV: {result['spectrum_csv']}")
     typer.echo(f"Spectrum PNG: {result['spectrum_png']}")
-
-
-@app.command()
-def benchmark(
-    predicted: Annotated[Path, typer.Argument(help="Predicted spectrum CSV.")],
-    reference: Annotated[Path, typer.Argument(help="Reference spectrum CSV with matching intensity convention.")],
-    output: Annotated[Path, typer.Option(help="JSON comparison report.")] = Path("benchmark.json"),
-    phase: Annotated[str, typer.Option(help="Reference sample phase.")] = "unspecified",
-    solvent: Annotated[str, typer.Option(help="Reference solvent or neat sample.")] = "unspecified",
-    temperature: Annotated[Optional[float], typer.Option(help="Reference temperature in K.")] = None,
-    measurement: Annotated[str, typer.Option(help="ATR, transmission, gas-phase, etc.")] = "unspecified",
-    shift_window: Annotated[float, typer.Option(min=0.0, help="Search +/- this global band shift in cm^-1 (diagnostic only). ")] = 0.0,
-    shift_step: Annotated[float, typer.Option(min=0.1, help="Global-shift search increment in cm^-1.")] = 1.0,
-    overlay: Annotated[Optional[Path], typer.Option(help="Optional PNG overlay; calculated trace uses the diagnostic best shift.")] = None,
-) -> None:
-    """Compare a predicted spectrum CSV against a numerical reference spectrum."""
-    from .benchmark import compare_spectra, write_benchmark_result, write_comparison_plot
-    metrics = compare_spectra(predicted, reference, shift_window=shift_window, shift_step=shift_step)
-    report = write_benchmark_result(output, predicted=predicted, reference=reference, metrics=metrics, conditions={"phase": phase, "solvent": solvent, "temperature_K": temperature, "measurement": measurement})
-    correlation = metrics["pearson_correlation"]
-    typer.echo(f"Correlation: {correlation:.4f}" if correlation is not None else "Correlation: undefined (flat trace)")
-    typer.echo(f"RMSE: {metrics['rmse']:.4f}")
-    if shift_window:
-        aligned = metrics["shift_aligned"]
-        typer.echo(f"Best diagnostic shift: {metrics['best_global_shift_cm-1']:+.1f} cm^-1")
-        aligned_correlation = aligned["pearson_correlation"]
-        typer.echo(f"Shift-aligned correlation: {aligned_correlation:.4f}"
-                   if aligned_correlation is not None else "Shift-aligned correlation: undefined (flat trace)")
-    if overlay:
-        plot = write_comparison_plot(overlay, predicted=predicted, reference=reference, best_shift_cm_1=metrics["best_global_shift_cm-1"])
-        typer.echo(f"Overlay: {plot}")
-    typer.echo(f"Report: {report}")
 
 
 @app.command(name="ir-benchmark")
@@ -910,127 +945,6 @@ def ir_benchmark(
         typer.echo(f"Mean correlation: {aggregate['mean_pearson_correlation']:.4f}")
     if aggregate["mean_rmse"] is not None:
         typer.echo(f"Mean RMSE: {aggregate['mean_rmse']:.4f}")
-    typer.echo(f"Report: {output}")
-
-
-@app.command(name="specialist-rate-benchmark")
-def specialist_rate_benchmark(
-    manifest: Annotated[Path, typer.Argument(help="Specialist-rate benchmark manifest JSON.")],
-    results_dir: Annotated[Path, typer.Argument(help="Directory containing one <case-id>.json provider prediction per case.")],
-    output: Annotated[Path, typer.Option(help="Aggregate benchmark report JSON.")] = Path("specialist-rate-benchmark-report.json"),
-) -> None:
-    """Evaluate capture/VTST/master-equation evidence against a locked benchmark."""
-    from .specialist_rate_benchmark import (
-        evaluate_specialist_rate_benchmark,
-        write_specialist_rate_benchmark,
-    )
-    try:
-        report = evaluate_specialist_rate_benchmark(manifest, results_dir)
-    except (OSError, ValueError, json.JSONDecodeError) as error:
-        raise typer.BadParameter(str(error)) from error
-    write_specialist_rate_benchmark(output, report)
-    typer.echo(f"Specialist-rate benchmark status: {report['status']}")
-    typer.echo(f"Support claim allowed: {report['support_claim_allowed']}")
-    typer.echo(f"Report: {output}")
-
-
-@app.command(name="stability-prepare-mess-input")
-def stability_prepare_mess_input(
-    model: Annotated[Path, typer.Argument(help="Explicit source-backed one-well MESS model JSON.")],
-    output_dir: Annotated[Path, typer.Argument(help="Directory for deterministic MESS input artifacts.")],
-) -> None:
-    """Prepare, but do not execute, a hash-bound MESS master-equation input."""
-    from .mess_adapter import prepare_mess_input
-    try:
-        spec = json.loads(model.read_text())
-        result = prepare_mess_input(spec, output_dir)
-    except (OSError, ValueError, json.JSONDecodeError) as error:
-        raise typer.BadParameter(str(error)) from error
-    typer.echo(f"MESS preparation status: {result['status']}")
-    typer.echo(f"Input: {result['input']}")
-    typer.echo(f"Manifest: {result['manifest']}")
-
-
-@app.command(name="stability-run-mess-input")
-def stability_run_mess_input(
-    prepared_dir: Annotated[Path, typer.Argument(help="Directory produced by stability-prepare-mess-input.")],
-    mess_executable: Annotated[str, typer.Option(help="MESS executable; defaults to `mess` on PATH.")] = "mess",
-    timeout_seconds: Annotated[float, typer.Option(min=0.001, help="Hard wall-time limit for MESS.")] = 3600.0,
-) -> None:
-    """Run a prepared MESS input while retaining a still-unadmitted rate table."""
-    from .mess_adapter import run_prepared_mess_input
-    try:
-        result = run_prepared_mess_input(
-            prepared_dir, executable=mess_executable, timeout_seconds=timeout_seconds,
-        )
-    except (OSError, ValueError, json.JSONDecodeError) as error:
-        raise typer.BadParameter(str(error)) from error
-    typer.echo(f"MESS execution status: {result['status']}")
-    typer.echo(f"Checkpoint reused: {result['checkpoint_reused']}")
-    typer.echo(f"Manifest: {result['manifest']}")
-
-
-@app.command(name="stability-finalize-mess-rate")
-def stability_finalize_mess_rate(
-    prepared_dir: Annotated[Path, typer.Argument(
-        help="Completed directory produced by stability-run-mess-input.",
-    )],
-    admission_evidence: Annotated[Path, typer.Argument(
-        help="Explicit unit, uncertainty, collision, and thermodynamic evidence JSON.",
-    )],
-    specialist_request: Annotated[Path, typer.Argument(
-        help="Original exported STORCA specialist-rate request JSON.",
-    )],
-    rmg_env: Annotated[str, typer.Option(
-        help="Conda environment containing RMG-Py.",
-    )] = "rmg_env",
-) -> None:
-    """Admit a completed MESS grid and package it for network repropagation."""
-    from .mess_adapter import (
-        admit_mess_rate_table,
-        finalize_mess_specialist_rate_result,
-        write_admitted_mess_rmg_library,
-    )
-    try:
-        evidence = json.loads(admission_evidence.read_text())
-        request = json.loads(specialist_request.read_text())
-        admission = admit_mess_rate_table(prepared_dir, evidence)
-        if admission["status"] != "admitted":
-            raise ValueError(
-                "MESS rate rejected: " + ", ".join(admission["blocking_reasons"])
-            )
-        library = write_admitted_mess_rmg_library(
-            prepared_dir, rmg_env=rmg_env,
-        )
-        result = finalize_mess_specialist_rate_result(
-            prepared_dir, request,
-        )
-    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as error:
-        raise typer.BadParameter(str(error)) from error
-    typer.echo("MESS rate status: verified for network repair")
-    typer.echo(f"Condition rate: {library['condition_rate']['value']:.12g} {library['condition_rate']['units']}")
-    typer.echo(f"Library: {library['library']}")
-    typer.echo(f"Specialist result: {result['result']}")
-
-
-@app.command(name="plausibility-benchmark")
-def plausibility_benchmark(
-    manifest: Annotated[Path, typer.Argument(help="Plausibility benchmark manifest JSON.")],
-    results_dir: Annotated[Path, typer.Argument(help="Directory containing one <benchmark-id>.json dossier per accepted case.")],
-    output: Annotated[Path, typer.Option(help="Benchmark report JSON.")] = Path("plausibility-benchmark-report.json"),
-) -> None:
-    """Score persistence dossiers against accepted condition-matched references."""
-    from .plausibility_benchmark import evaluate_plausibility_manifest, write_plausibility_benchmark
-
-    try:
-        report = evaluate_plausibility_manifest(manifest, results_dir)
-    except (OSError, ValueError, json.JSONDecodeError) as error:
-        raise typer.BadParameter(str(error)) from error
-    write_plausibility_benchmark(output, report)
-    aggregate = report["aggregate"]
-    typer.echo(f"Accepted entries: {report['accepted_entries']}")
-    typer.echo(f"Evaluated entries: {report['evaluated_entries']}")
-    typer.echo(f"False reassurance count: {aggregate['false_reassurance_count']}")
     typer.echo(f"Report: {output}")
 
 
@@ -1129,6 +1043,7 @@ def spectrum_finalize(
         )
     except Exception as error:
         raise typer.BadParameter(f"Could not finalize spectrum: {error}") from error
+    _report_spectrum_products(run_dir, result)
     typer.echo(f"Spectrum CSV: {result['spectrum_csv']}")
     typer.echo(f"Spectrum PNG: {result['spectrum_png']}")
 
@@ -1178,864 +1093,6 @@ def reactivity(
     typer.echo(f"HOMO/LUMO gap: {orbitals['gap_eV']:.4f} eV")
     typer.echo(f"Hardness proxy: {proxies['hardness_proxy_eV']:.4f} eV")
     typer.echo(f"Qualitative report: {json_output}")
-
-
-@app.command()
-def stability(
-    smiles: Annotated[str, typer.Option(help="SMILES input to screen.")],
-    scenario: Annotated[str, typer.Option(help="Declared homogeneous-gas scenario: low-pressure-intrinsic, dry inert, dry air, or humid air.")],
-    output_dir: Annotated[Path, typer.Option(help="Parent directory for stability runs.")] = Path("runs"),
-    name: Annotated[Optional[str], typer.Option(help="Name used for the run directory.")] = None,
-    charge: Annotated[int, typer.Option(help="Molecular charge for the ORCA calculation.")] = 0,
-    multiplicity: Annotated[int, typer.Option(min=1, help="Spin multiplicity for the ORCA calculation.")] = 1,
-    cores: Annotated[int, typer.Option(min=1, help="ORCA CPU cores.")] = 1,
-    method_profile: Annotated[str, typer.Option(help="Named ORCA method profile used for optimization and frequencies.")] = "b3lyp-def2-svp",
-    rmg_env: Annotated[Optional[str], typer.Option(help="Optional Conda RMG environment; default uses PATH.")] = None,
-    rmg_command: Annotated[str, typer.Option(help="RMG executable or command.")] = "rmg.py",
-    temperature: Annotated[float, typer.Option(min=1.0, help="Reactor temperature in K.")] = 298.0,
-    pressure: Annotated[float, typer.Option(min=1e-9, help="Reactor pressure in bar.")] = 1.0,
-    barrier_threshold: Annotated[float, typer.Option(min=0.1, help="RMG route-energy discovery ceiling in kcal/mol; not a persistence threshold.")] = 50.0,
-    screen_tier: Annotated[str, typer.Option(help="RMG resource tier: quick-screen or review-screen.")] = "quick-screen",
-    target_duration_hours: Annotated[float, typer.Option(min=0.001, help="Declared condition duration in hours; used as the RMG simulation horizon.")] = 24.0,
-    retention_fraction: Annotated[float, typer.Option(min=0.01, max=0.9999, help="Retention criterion recorded in the condition contract.")] = 0.95,
-    light_condition: Annotated[str, typer.Option(help="Declared light condition; only 'dark' is currently supported.")] = "dark",
-    rmg_walltime: Annotated[Optional[str], typer.Option(help="Optional RMG wall-time override as DD:HH:MM:SS.")] = None,
-    rmg_max_processes: Annotated[Optional[int], typer.Option(min=1, help="Optional maximum RMG-process override.")] = None,
-    rmg_max_iterations: Annotated[Optional[int], typer.Option(min=1, help="Optional RMG iteration-limit override.")] = None,
-    rmg_max_edge_species: Annotated[Optional[int], typer.Option(min=1, help="Optional RMG edge-species-limit override.")] = None,
-    rmg_maximum_heavy_atoms: Annotated[Optional[int], typer.Option(min=1, help="Override the generated-species heavy-atom cap; default admits one target-target collision product.")] = None,
-    rmg_database_library: Annotated[list[str], typer.Option(help="Named kinetics library from the selected RMG database; repeatable.")] = [],
-    auto_reference_libraries: Annotated[bool, typer.Option(help="Automatically enable curated RMG libraries matching the target's elemental scope.")] = True,
-    reaction_library: Annotated[list[Path], typer.Option(help="Validated local generated RMG kinetics-library directory; repeatable.")] = [],
-    auto_verify_routes: Annotated[bool, typer.Option(help="Automatically verify modeled threshold-crossing routes with generic ORCA paths, Arkane rates, and repaired RMG propagation.")] = True,
-    verification_max_iterations: Annotated[int, typer.Option(min=1, help="Maximum flux-guided route verification/reinjection iterations.")] = 12,
-    verification_timeout_seconds: Annotated[float, typer.Option(min=1, help="Timeout for each individual ORCA route job; default is four hours.")] = 14400.0,
-    verification_orientations: Annotated[int, typer.Option(min=2, help="Maximum endpoint orientations; two agreeing paths are required for barrierless classification.")] = 3,
-    verification_neb_images: Annotated[int, typer.Option(min=5, help="Movable ORCA NEB-TS images per route orientation.")] = 8,
-    graph_xtb_discovery: Annotated[bool, typer.Option(help="Also run bounded target and declared-reactive-partner graph edits plus GFN2-xTB endpoint screening. xTB does not supply rates or barriers.")] = False,
-    graph_xtb_max_candidates: Annotated[int, typer.Option(min=0, help="Maximum graph-only xTB survivors eligible for existing high-level verification.")] = 4,
-    graph_xtb_energy_window: Annotated[float, typer.Option(help="Endergonic GFN2-xTB endpoint-energy screening ceiling in kcal/mol; not a barrier cutoff.")] = 80.0,
-    graph_xtb_executable: Annotated[Optional[str], typer.Option(help="Optional xTB executable path for graph/xTB endpoint screening.")] = None,
-    rate_uncertainty_evidence: Annotated[Optional[Path], typer.Option(help="JSON artifact with explicit per-route rate multiplier bounds and provenance for t95-conditioned verification allocation.")] = None,
-) -> None:
-    """Collect ORCA local-minimum and RMG pathway evidence under stated conditions."""
-    from .stability import run_stability_screen
-    from .methods import harmonic_method_profile
-    from .plausibility import electronic_state_parity
-    from .kinetic_uncertainty import load_rate_uncertainty_evidence
-
-    try:
-        profile = harmonic_method_profile(method_profile)
-        uncertainty_records = (
-            load_rate_uncertainty_evidence(rate_uncertainty_evidence)
-            if rate_uncertainty_evidence is not None else ()
-        )
-        electronic_state = electronic_state_parity(
-            smiles, charge=charge, multiplicity=multiplicity,
-        )
-        if not electronic_state["spin_parity_consistent"]:
-            raise ValueError(
-                "Declared charge/multiplicity has the wrong electron parity for the molecular formula "
-                f"({electronic_state['electron_count']} electrons, multiplicity {multiplicity})"
-            )
-    except (FileNotFoundError, KeyError, TypeError, ValueError) as error:
-        raise typer.BadParameter(str(error)) from error
-
-    run_dir = create_run_directory(output_dir, name or "stability")
-    try:
-        result = run_stability_screen(
-            smiles,
-            run_dir,
-            charge=charge,
-            multiplicity=multiplicity,
-            ncores=cores,
-            method_profile=profile,
-            scenario=scenario,
-            screen_tier=screen_tier,
-            target_duration_hours=target_duration_hours,
-            retention_fraction=retention_fraction,
-            light_condition=light_condition,
-            rmg_env=rmg_env,
-            rmg_command=rmg_command,
-            temperature=temperature,
-            pressure=pressure,
-            barrier_threshold=barrier_threshold,
-            rmg_walltime=rmg_walltime,
-            rmg_max_processes=rmg_max_processes,
-            rmg_max_iterations=rmg_max_iterations,
-            rmg_max_edge_species=rmg_max_edge_species,
-            rmg_maximum_heavy_atoms=rmg_maximum_heavy_atoms,
-            database_reaction_libraries=rmg_database_library,
-            auto_reference_libraries=auto_reference_libraries,
-            reaction_libraries=reaction_library,
-            auto_verify_routes=auto_verify_routes,
-            verification_max_iterations=verification_max_iterations,
-            verification_timeout_seconds=verification_timeout_seconds,
-            verification_orientations=verification_orientations,
-            verification_neb_images=verification_neb_images,
-            graph_xtb_discovery=graph_xtb_discovery,
-            graph_xtb_budget={
-                "max_candidates_for_verification": graph_xtb_max_candidates,
-                "energy_window_kcal_mol": graph_xtb_energy_window,
-            },
-            graph_xtb_executable=graph_xtb_executable,
-            rate_uncertainty_evidence=uncertainty_records,
-        )
-    except Exception:
-        typer.echo(f"Run directory retained for diagnosis: {run_dir}", err=True)
-        raise
-    typer.echo(f"Stability screen completed: {run_dir}")
-    typer.echo(f"Assessment: {result['assessment']['status']}")
-    typer.echo(f"ORCA evidence: {result['orca_evidence']['status']}")
-    typer.echo(f"RMG evidence: {result['rmg_evidence']['status']}")
-    if result.get("mechanism_coverage"):
-        coverage = result["mechanism_coverage"]
-        typer.echo(f"Mechanism coverage: {coverage['status']}")
-        typer.echo(
-            "Observable coverage gate: "
-            + ("passed" if coverage.get("supports_observable_claim") else "unresolved")
-        )
-    if result["risk_flags"]:
-        typer.echo(f"Risk flags: {', '.join(result['risk_flags'])}")
-    typer.echo(f"Result JSON: {result['result_json']}")
-
-
-@app.command(name="stability-resume-verification")
-def stability_resume_verification(
-    run_dir: Annotated[
-        Path,
-        typer.Argument(help="Retained stability run with an incomplete verification session."),
-    ],
-    cores: Annotated[
-        Optional[int],
-        typer.Option(min=1, help="Execution-only ORCA core-count amendment for this continuation."),
-    ] = None,
-    specialist_rate_result: Annotated[
-        Optional[Path],
-        typer.Option(
-            "--specialist-rate-result",
-            help="Matching retained specialist-result JSON file, or directory of result JSON files.",
-        ),
-    ] = None,
-) -> None:
-    """Continue retained route verification under its exact scientific contract."""
-    from .verification_resume import resume_stability_verification
-
-    try:
-        result = resume_stability_verification(
-            run_dir,
-            **({"ncores": cores} if cores is not None else {}),
-            **(
-                {"specialist_rate_result": specialist_rate_result}
-                if specialist_rate_result is not None else {}
-            ),
-        )
-    except (FileNotFoundError, KeyError, TypeError, ValueError) as error:
-        raise typer.BadParameter(str(error)) from error
-    summary = result["verification_summary"]
-    typer.echo(f"Verification continuation: {summary['status']}")
-    typer.echo(f"Assessment: {result['assessment']['status']}")
-    typer.echo(f"Session: {(summary.get('artifacts') or {}).get('session_directory')}")
-    typer.echo(f"Result: {result['result_json']}")
-
-
-@app.command(name="stability-export-specialist-request")
-def stability_export_specialist_request(
-    run_dir: Annotated[
-        Path,
-        typer.Argument(help="Retained stability run with a specialist-rate deferral."),
-    ],
-) -> None:
-    """Export immutable rate requests without repeating ORCA path verification."""
-    from .verification_resume import export_specialist_rate_requests
-
-    try:
-        result = export_specialist_rate_requests(run_dir)
-    except (FileNotFoundError, KeyError, TypeError, ValueError) as error:
-        raise typer.BadParameter(str(error)) from error
-    typer.echo(f"Specialist requests exported: {len(result['requests'])}")
-    for item in result["requests"]:
-        typer.echo(f"{item['route_id']}: {item['request']}")
-
-
-@app.command(name="stability-verify")
-def stability_verify(
-    run_dir: Annotated[Path, typer.Argument(help="Completed stability-screen directory.")],
-    route: Annotated[int, typer.Option(min=0, help="Zero-based candidate route index to prepare for ORCA verification.")],
-) -> None:
-    """Prepare ORCA route verification after kinetic relevance has been established."""
-    from .route_verify import prepare_route_verification
-
-    try:
-        result = prepare_route_verification(run_dir, route)
-    except (FileNotFoundError, ValueError) as error:
-        raise typer.BadParameter(str(error)) from error
-    typer.echo(f"Route-verification dossier: {result['path']}")
-
-
-@app.command(name="stability-repair-collision")
-def stability_repair_collision(
-    run_dir: Annotated[Path, typer.Argument(help="Completed stability-screen directory containing stability.json.")],
-    execute_endpoints: Annotated[bool, typer.Option(help="Run ORCA optimization/frequency jobs for all resolved endpoint species.")] = False,
-    cores: Annotated[int, typer.Option(min=1, help="ORCA cores for each endpoint job.")] = 1,
-) -> None:
-    """Prepare ORCA repair work for RMG collision-limit kinetics violations."""
-    from .collision_repair import prepare_collision_rate_repairs
-    try:
-        result = prepare_collision_rate_repairs(run_dir, execute_endpoints=execute_endpoints, ncores=cores)
-    except (FileNotFoundError, ValueError) as error:
-        raise typer.BadParameter(str(error)) from error
-    typer.echo(f"Collision-rate repair dossier: {result['path']}")
-
-
-@app.command(name="stability-scan-association")
-def stability_scan_association(
-    run_dir: Annotated[Path, typer.Argument(help="Stability-screen directory after stability-repair-collision.")],
-    execute: Annotated[bool, typer.Option(help="Execute the prepared ORCA doublet approach scans.")] = False,
-    cores: Annotated[int, typer.Option(min=1, help="ORCA cores per scan.")] = 1,
-    steps: Annotated[int, typer.Option(min=5, help="Relaxed-scan points per orientation.")] = 16,
-) -> None:
-    """Prepare or run spin-consistent scans for barrierless association candidates."""
-    from .collision_repair import prepare_association_scans
-    try:
-        result = prepare_association_scans(run_dir, execute=execute, ncores=cores, steps=steps)
-    except (FileNotFoundError, ValueError) as error:
-        raise typer.BadParameter(str(error)) from error
-    typer.echo(f"Association-scan dossier: {result['path']}")
-
-
-@app.command(name="stability-finalize-association")
-def stability_finalize_association(
-    run_dir: Annotated[Path, typer.Argument(help="Stability-screen directory after completed association scans.")],
-) -> None:
-    """Record whether completed ORCA scans support a barrierless or TS route."""
-    from .collision_repair import finalize_association_verification
-    try:
-        result = finalize_association_verification(run_dir)
-    except (FileNotFoundError, ValueError) as error:
-        raise typer.BadParameter(str(error)) from error
-    typer.echo(f"Association verification: {result['status']}")
-    typer.echo(f"Association verification dossier: {result['path']}")
-
-
-@app.command(name="stability-repair-run")
-def stability_repair_run(
-    run_dir: Annotated[Path, typer.Argument(help="Collision-limited stability-screen directory.")],
-    cores: Annotated[int, typer.Option(min=1, help="ORCA cores per job.")] = 1,
-    scan_steps: Annotated[int, typer.Option(min=5, help="Relaxed-scan points per orientation.")] = 16,
-) -> None:
-    """Run endpoint and association evidence, then issue a fail-closed route result."""
-    from .collision_repair import run_collision_repair_pipeline
-    try:
-        result = run_collision_repair_pipeline(run_dir, ncores=cores, scan_steps=scan_steps)
-    except (FileNotFoundError, ValueError) as error:
-        raise typer.BadParameter(str(error)) from error
-    typer.echo(f"Collision-repair assessment: {result['status']}")
-    typer.echo(f"Collision-repair pipeline: {result['path']}")
-
-
-@app.command(name="stability-explain")
-def stability_explain(
-    report: Annotated[Path, typer.Argument(help="Stability run directory or retained result JSON.")],
-    route: Annotated[Optional[str], typer.Option(help="Route ID or zero-based route index; default selects the leading executable route.")] = None,
-    output_dir: Annotated[Optional[Path], typer.Option(help="Explanation directory; defaults to <run>/explanation.")] = None,
-    prepare_only: Annotated[bool, typer.Option(help="Build endpoints and a clearly labelled preview without running ORCA paths.")] = False,
-    charge: Annotated[Optional[int], typer.Option(help="Override the route's total charge.")] = None,
-    multiplicity: Annotated[Optional[int], typer.Option(min=1, help="Override the route's total spin multiplicity.")] = None,
-    cores: Annotated[int, typer.Option(min=1, help="ORCA CPU cores.")] = 1,
-    method_profile: Annotated[str, typer.Option(help="Named ORCA method profile used consistently across the path.")] = "b3lyp-def2-svp",
-    timeout_seconds: Annotated[float, typer.Option(min=1, help="Timeout for each individual ORCA job; default is four hours.")] = 14400.0,
-    scan_steps: Annotated[int, typer.Option(min=3, help="Relaxed dissociation-scan points.")] = 20,
-    neb_images: Annotated[int, typer.Option(min=3, help="Movable images in an activated-route NEB-TS calculation.")] = 8,
-) -> None:
-    """Explain a selected instability with a computed path and labelled animation."""
-    from .methods import harmonic_method_profile
-    from .reaction_path import run_decomposition_explanation
-
-    try:
-        profile = harmonic_method_profile(method_profile)
-        result = run_decomposition_explanation(
-            report,
-            output_dir=output_dir,
-            route_id=route,
-            prepare_only=prepare_only,
-            charge=charge,
-            multiplicity=multiplicity,
-            ncores=cores,
-            method_keywords=profile["orca_keywords"],
-            timeout_seconds=timeout_seconds,
-            scan_steps=scan_steps,
-            neb_images=neb_images,
-        )
-    except (FileNotFoundError, ValueError) as error:
-        raise typer.BadParameter(str(error)) from error
-    typer.echo(f"Decomposition explanation: {result['result_json']}")
-    typer.echo(f"Status: {result['status']}")
-    if result.get("visuals", {}).get("animation"):
-        typer.echo(f"Animation: {result['visuals']['animation']}")
-    if result.get("failure_reason"):
-        typer.echo(f"Reason: {result['failure_reason']}", err=True)
-
-
-@app.command(name="stability-ladder")
-def stability_ladder(
-    smiles: Annotated[str, typer.Option(help="SMILES input to screen through the ordered condition ladder.")],
-    output_dir: Annotated[Path, typer.Option(help="Parent directory for ladder runs.")] = Path("runs"),
-    name: Annotated[Optional[str], typer.Option(help="Name used for the run directory.")] = None,
-    temperature: Annotated[float, typer.Option(min=273.15, max=323.15, help="Stage temperature in K.")] = 298.15,
-    pressure: Annotated[float, typer.Option(min=0.01, help="Ambient-stage pressure in bar.")] = 1.0,
-    relative_humidity: Annotated[float, typer.Option(min=0.0, max=1.0, help="Humid-air relative humidity as a fraction.")] = 0.5,
-    retention_fraction: Annotated[float, typer.Option(min=0.01, max=0.9999)] = 0.95,
-    maximum_duration_days: Annotated[float, typer.Option(min=0.01, help="Simulation horizon for each executable dark-gas stage.")] = 365.0,
-    photolysis_evidence: Annotated[Optional[Path], typer.Option(help="JSON with cross section, quantum yield, and calculated photolysis rate.")] = None,
-    computational_light_spectrum: Annotated[Optional[Path], typer.Option(help="Bounded TD-DFT light source CSV; defaults to bundled ASTM G173-03 AM1.5.")] = Path("references/astm-g173-am15g.csv"),
-    rmg_env: Annotated[Optional[str], typer.Option(help="Conda RMG environment, e.g. rmg_env.")] = None,
-    screen_tier: Annotated[str, typer.Option(help="RMG resource tier.")] = "quick-screen",
-    charge: Annotated[int, typer.Option()] = 0,
-    multiplicity: Annotated[int, typer.Option(min=1)] = 1,
-    cores: Annotated[int, typer.Option(min=1)] = 1,
-    light_nroots: Annotated[int, typer.Option(min=1, help="Full LR-TDDFT roots for each sunlight screen.")] = 20,
-    rmg_workers: Annotated[Optional[int], typer.Option(min=1, help="RMG model-generation worker processes; defaults to the conservative tier setting (1).")]= None,
-    rmg_objects_per_iteration: Annotated[int, typer.Option(min=1, help="RMG objects admitted per enlargement cycle; keep 1 unless an A/B mechanism comparison justifies more.")] = 1,
-    rmg_maximum_heavy_atoms: Annotated[Optional[int], typer.Option(min=1, help="Override the generated-species heavy-atom cap for every ladder stage.")] = None,
-    rmg_database_library: Annotated[list[str], typer.Option(help="Named kinetics library from the selected RMG database; repeatable.")] = [],
-    auto_reference_libraries: Annotated[bool, typer.Option(help="Automatically enable curated RMG libraries matching the target's elemental scope.")] = True,
-    rmg_retry_attempts: Annotated[int, typer.Option(min=1, max=3, help="Bounded seed-restart attempts after genuine RMG resource exhaustion.")] = 2,
-    rmg_heartbeat_timeout_minutes: Annotated[Optional[float], typer.Option(min=1, help="Optional no-log-progress timeout for an RMG attempt.")] = None,
-    rmg_start_method: Annotated[str, typer.Option(help="RMG multiprocessing start method: auto uses fork on macOS.")] = "auto",
-    method_profile: Annotated[str, typer.Option()] = "b3lyp-def2-svp",
-    reaction_library: Annotated[list[Path], typer.Option(help="Validated local generated RMG kinetics-library directory; repeatable.")] = [],
-    auto_verify_routes: Annotated[bool, typer.Option(help="Automatically run flux-guided generic ORCA/Arkane verification and repaired RMG propagation.")] = True,
-    verification_max_iterations: Annotated[int, typer.Option(min=1, help="Maximum route verification/reinjection iterations per ladder stage.")] = 12,
-    verification_timeout_seconds: Annotated[float, typer.Option(min=1, help="Timeout for each individual ORCA route job; default is four hours.")] = 14400.0,
-    verification_orientations: Annotated[int, typer.Option(min=2, help="Maximum endpoint orientations per route.")] = 3,
-    verification_neb_images: Annotated[int, typer.Option(min=5, help="Movable ORCA NEB-TS images per orientation.")] = 8,
-    campaign_mode: Annotated[str, typer.Option(help="worst_case_search stops after the first verified t95; environment_map runs every requested rung.")] = "worst_case_search",
-    graph_xtb_discovery: Annotated[bool, typer.Option(help="Run bounded target and condition-specific reactive-partner graph edits plus GFN2-xTB endpoint screening for each gas rung. xTB does not supply rates or barriers.")] = False,
-    graph_xtb_max_candidates: Annotated[int, typer.Option(min=0, help="Maximum graph-only xTB survivors per condition rung eligible for existing high-level verification.")] = 4,
-    graph_xtb_energy_window: Annotated[float, typer.Option(help="Endergonic GFN2-xTB endpoint-energy screening ceiling in kcal/mol; not a barrier cutoff.")] = 80.0,
-    graph_xtb_executable: Annotated[Optional[str], typer.Option(help="Optional xTB executable path for graph/xTB endpoint screening.")] = None,
-    rate_uncertainty_evidence: Annotated[Optional[Path], typer.Option(help="JSON artifact with explicit rate multiplier bounds. Records are matched independently within every ladder condition.")] = None,
-    solution_evidence_bundle: Annotated[list[Path], typer.Option(help="Verified-input unimolecular or mass-action implicit-solution lane bundle; repeatable. The bundle target_smiles must match this campaign.")] = [],
-) -> None:
-    """Screen an ordered gas-condition campaign with explicit stopping semantics."""
-    from .condition_ladder import run_condition_ladder
-    from .kinetic_uncertainty import load_rate_uncertainty_evidence
-    from .methods import harmonic_method_profile
-    from .reaction_candidates import canonical_smiles
-    from .solution_kinetics import ImplicitSolutionEnvironment, VerifiedSolutionNetwork
-    from .solution_mass_action import MassActionSolutionEnvironment, VerifiedMassActionNetwork
-    from .stability import run_stability_screen
-
-    if campaign_mode not in {"worst_case_search", "environment_map"}:
-        raise typer.BadParameter(
-            "campaign_mode must be 'worst_case_search' or 'environment_map'",
-            param_hint="--campaign-mode",
-        )
-    run_dir = create_run_directory(output_dir, name or "stability-ladder")
-    profile = harmonic_method_profile(method_profile)
-    uncertainty_records = (
-        load_rate_uncertainty_evidence(rate_uncertainty_evidence)
-        if rate_uncertainty_evidence is not None else ()
-    )
-    solution_payloads: list[tuple[Path, dict, str, str]] = []
-    target_identity = canonical_smiles(smiles)
-    for bundle_path in solution_evidence_bundle:
-        if not bundle_path.is_file():
-            raise typer.BadParameter(
-                f"Solution evidence bundle not found: {bundle_path}",
-                param_hint="--solution-evidence-bundle",
-            )
-        try:
-            payload = json.loads(bundle_path.read_text())
-            bundle_kind = str(payload.get("kind") or "")
-            if bundle_kind not in {
-                "verified_implicit_solution_stability_bundle",
-                "verified_implicit_solution_mass_action_stability_bundle",
-            }:
-                raise ValueError("invalid bundle kind")
-            if canonical_smiles(str(payload.get("target_smiles") or "")) != target_identity:
-                raise ValueError("target_smiles does not match the stability-ladder target")
-            if bundle_kind == "verified_implicit_solution_stability_bundle":
-                ImplicitSolutionEnvironment.from_dict(payload.get("environment") or {})
-                VerifiedSolutionNetwork.from_dict(payload.get("network") or {})
-            else:
-                MassActionSolutionEnvironment.from_dict(payload.get("environment") or {})
-                VerifiedMassActionNetwork.from_dict(payload.get("network") or {})
-        except Exception as error:
-            raise typer.BadParameter(
-                f"Invalid solution evidence bundle {bundle_path}: {type(error).__name__}: {error}",
-                param_hint="--solution-evidence-bundle",
-            ) from error
-        payload_hash = "sha256:" + hashlib.sha256(
-            json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        ).hexdigest()
-        solution_payloads.append((bundle_path, payload, payload_hash, bundle_kind))
-    shared_parent_orca: dict | None = None
-
-    def dark_gas_stage(stage_smiles: str, stage_dir: Path, **stage_kwargs) -> dict:
-        nonlocal shared_parent_orca
-        stage_libraries = [*reaction_library, *stage_kwargs.pop("reaction_libraries", [])]
-        stage_temperature = stage_kwargs.pop("temperature", temperature)
-        stage_pressure = stage_kwargs.pop("pressure", pressure)
-        stage_result = run_stability_screen(
-            stage_smiles, stage_dir, scenario=stage_kwargs.pop("scenario"),
-            scenario_config=stage_kwargs.pop("scenario_config"),
-            target_duration_hours=stage_kwargs.pop("target_duration_hours"),
-            retention_fraction=stage_kwargs.pop("retention_fraction"),
-            light_condition=stage_kwargs.pop("light_condition", "dark"),
-            light_model=stage_kwargs.pop("light_model", None),
-            rmg_env=rmg_env, screen_tier=screen_tier, temperature=stage_temperature,
-            pressure=stage_pressure, charge=charge, multiplicity=multiplicity, ncores=cores,
-            # RMG 4 multiprocessing is not portable on macOS: spawned workers
-            # can lose the initialized kinetics database.  ORCA cores and RMG
-            # workers are therefore deliberately independent.
-            rmg_max_processes=rmg_workers,
-            rmg_max_objects_per_iteration=rmg_objects_per_iteration,
-            rmg_maximum_heavy_atoms=rmg_maximum_heavy_atoms,
-            rmg_retry_attempts=rmg_retry_attempts,
-            rmg_heartbeat_timeout_seconds=(rmg_heartbeat_timeout_minutes * 60 if rmg_heartbeat_timeout_minutes else None),
-            rmg_start_method=rmg_start_method,
-            method_profile=profile,
-            precomputed_orca_evidence=shared_parent_orca,
-            reaction_libraries=stage_libraries,
-            database_reaction_libraries=rmg_database_library,
-            auto_reference_libraries=auto_reference_libraries,
-            auto_verify_routes=auto_verify_routes,
-            verification_max_iterations=verification_max_iterations,
-            verification_timeout_seconds=verification_timeout_seconds,
-            verification_orientations=verification_orientations,
-            verification_neb_images=verification_neb_images,
-            graph_xtb_budget={
-                "max_candidates_for_verification": graph_xtb_max_candidates,
-                "energy_window_kcal_mol": graph_xtb_energy_window,
-            },
-            graph_xtb_discovery=graph_xtb_discovery,
-            graph_xtb_executable=graph_xtb_executable,
-            rate_uncertainty_evidence=uncertainty_records,
-        )
-        if shared_parent_orca is None and stage_result.get("orca_evidence", {}).get("status") == "completed":
-            shared_parent_orca = stage_result["orca_evidence"]
-        return stage_result
-
-    try:
-        result = run_condition_ladder(
-            smiles, run_dir, stage_runner=dark_gas_stage, temperature_K=temperature,
-            pressure_bar=pressure, relative_humidity=relative_humidity,
-            retention_fraction=retention_fraction, maximum_duration_days=maximum_duration_days,
-            photolysis_evidence=photolysis_evidence,
-            computational_light_spectrum=computational_light_spectrum,
-            rmg_env=rmg_env,
-            ncores=cores,
-            charge=charge,
-            multiplicity=multiplicity,
-            method_keywords=profile["orca_keywords"],
-            light_nroots=light_nroots,
-            campaign_mode=campaign_mode,
-        )
-        if solution_payloads:
-            from .condition_ladder import attach_additional_lane_runs
-            from .lanes.solution import implicit_solution_lane_definition
-            from .lanes.solution_mass_action import implicit_solution_mass_action_lane_definition
-            from .solution_mass_action_stability import run_implicit_solution_mass_action_bundle
-            from .solution_stability import run_implicit_solution_stability_bundle
-
-            additional_runs = []
-            stop_after_verified = campaign_mode == "worst_case_search" and result.get("first_t95_stage") is not None
-            for solution_index, (bundle_path, payload, payload_hash, bundle_kind) in enumerate(solution_payloads, 1):
-                mass_action = bundle_kind == "verified_implicit_solution_mass_action_stability_bundle"
-                definition = (
-                    implicit_solution_mass_action_lane_definition()
-                    if mass_action else implicit_solution_lane_definition()
-                )
-                stage_id = (
-                    f"solution-mass-action-{solution_index:03d}"
-                    if mass_action else f"solution-implicit-{solution_index:03d}"
-                )
-                if stop_after_verified:
-                    skipped = {
-                        "id": stage_id,
-                        "source_bundle": str(bundle_path),
-                        "input_bundle_sha256": payload_hash,
-                        "status": "not_run_after_first_verified_t95",
-                        "lane_result": {
-                            "schema_version": 1,
-                            "kind": "storca_stability_lane_result",
-                            "lane_id": definition.lane_id,
-                            "lane_contract_id": definition.as_dict()["contract_id"],
-                            "admission_status": "supported",
-                            "support_level": definition.support_level,
-                            "execution_status": "not_run_after_first_verified_t95",
-                            "observable_status": "not_run",
-                            "requested_observable": "t95",
-                            "observable_value": None,
-                            "observable_units": None,
-                            "reason": "The worst-case campaign had already retained its first verified t95.",
-                        },
-                    }
-                    additional_runs.append(skipped)
-                    continue
-                runner = (
-                    run_implicit_solution_mass_action_bundle
-                    if mass_action else run_implicit_solution_stability_bundle
-                )
-                lane_result = runner(payload, run_dir / "additional-environment-lanes" / stage_id)
-                entry = {
-                    "id": stage_id,
-                    "source_bundle": str(bundle_path),
-                    "input_bundle_sha256": payload_hash,
-                    **lane_result,
-                }
-                additional_runs.append(entry)
-                if (
-                    campaign_mode == "worst_case_search"
-                    and lane_result.get("estimated_time_to_retention_seconds") is not None
-                ):
-                    stop_after_verified = True
-            result = attach_additional_lane_runs(result, additional_runs)
-    except Exception:
-        typer.echo(f"Run directory retained for diagnosis: {run_dir}", err=True)
-        raise
-    typer.echo(f"Condition ladder completed: {run_dir}")
-    typer.echo(f"Verdict: {result['verdict']}")
-    if result["first_t95_stage"]:
-        typer.echo(f"First verified t95 stage: {result['first_t95_stage']}")
-    typer.echo(f"Result JSON: {result['result_json']}")
-
-
-@app.command(name="stability-lanes")
-def stability_lanes(
-    environment_kind: Annotated[Optional[str], typer.Option(help="Only show lanes for this exact environment kind.")] = None,
-    json_output: Annotated[bool, typer.Option("--json", help="Print the complete lane registry as JSON.")] = False,
-) -> None:
-    """List stability lanes and their actual scientific support level."""
-    from .lanes import build_stability_lane_registry
-
-    registry = build_stability_lane_registry()
-    definitions = [
-        definition for definition in registry.definitions()
-        if environment_kind is None or definition.environment_kind == environment_kind
-    ]
-    if json_output:
-        payload = registry.as_dict()
-        if environment_kind is not None:
-            payload = {
-                **payload,
-                "filter": {"environment_kind": environment_kind},
-                "lane_count": len(definitions),
-                "lanes": [definition.as_dict() for definition in definitions],
-            }
-        typer.echo(json.dumps(payload, indent=2, sort_keys=True))
-        return
-    if not definitions:
-        typer.echo("No registered stability lanes match the requested environment kind.")
-        raise typer.Exit(code=1)
-    for definition in definitions:
-        typer.echo(
-            f"{definition.lane_id}: {definition.support_level} "
-            f"[{definition.environment_kind}]"
-        )
-
-
-@app.command(name="stability-campaign")
-def stability_campaign(
-    request: Annotated[Path, typer.Option(help="Versioned JSON stability-campaign request.")],
-    campaign_dir: Annotated[Path, typer.Option(help="Exact preparation directory; reuse only with the same immutable scientific request.")],
-    execute: Annotated[bool, typer.Option(help="Explicitly execute admitted gas and restricted implicit-solution t95 lanes; the immutable request must also authorize explicit_execute.")] = False,
-    cores: Annotated[int, typer.Option(min=1, help="Cores passed to bounded gas or solution path-verification calculations.")] = 1,
-    rmg_env: Annotated[str, typer.Option(help="Conda environment containing RMG and Arkane.")] = "rmg_env",
-    graph_xtb_executable: Annotated[Optional[str], typer.Option(help="Optional explicit xTB executable for bounded graph/xTB discovery.")] = None,
-    screen_tier: Annotated[str, typer.Option(help="RMG resource tier: quick-screen or review-screen.")] = "quick-screen",
-) -> None:
-    """Prepare a campaign, or execute admitted gas and restricted solution lanes."""
-
-    if not request.is_file():
-        raise typer.BadParameter(
-            f"Stability campaign request not found: {request}", param_hint="--request",
-        )
-    try:
-        if execute:
-            from .campaign_execution import load_and_execute_stability_campaign
-
-            result = load_and_execute_stability_campaign(
-                request,
-                campaign_dir,
-                ncores=cores,
-                rmg_env=rmg_env,
-                graph_xtb_executable=graph_xtb_executable,
-                screen_tier=screen_tier,
-            )
-        else:
-            from .campaign_planning import load_and_prepare_stability_campaign
-
-            result = load_and_prepare_stability_campaign(request, campaign_dir)
-    except (TypeError, ValueError, json.JSONDecodeError) as error:
-        raise typer.BadParameter(str(error), param_hint="--request") from error
-    summary = result["summary"]
-    typer.echo(f"Stability campaign: {result['status']}")
-    typer.echo(f"Contract: {result['campaign_contract_id']}")
-    typer.echo(
-        "Ready lane requests: "
-        f"{len(summary['ready_lane_request_ids'])}/{summary['lane_request_count']}"
-    )
-    if summary["blocked_lane_request_ids"]:
-        typer.echo(
-            "Blocked lane requests: " + ", ".join(summary["blocked_lane_request_ids"])
-        )
-    if execute:
-        typer.echo(
-            "Explicit campaign execution was requested; inspect each lane result and "
-            "observable claim for its retained evidence status."
-        )
-        typer.echo(f"Execution JSON: {result['execution_json']}")
-    else:
-        typer.echo("No ORCA, xTB, RMG, Arkane, or Cantera calculation was launched.")
-    typer.echo(f"Plan JSON: {result['plan_json']}")
-    if execute and result["status"] == "failed_closed":
-        raise typer.Exit(code=1)
-
-
-@app.command(name="solution-stability")
-def solution_stability(
-    evidence_bundle: Annotated[Path, typer.Option(help="JSON bundle containing the implicit-solution contract and externally verified unimolecular network.")],
-    output_dir: Annotated[Path, typer.Option(help="Parent directory for retained solution-lane artifacts.")] = Path("runs"),
-    name: Annotated[Optional[str], typer.Option(help="Name used for the run directory.")] = None,
-    profile_points: Annotated[int, typer.Option(min=20, max=1000, help="Retained logarithmic concentration-profile points.")] = 160,
-) -> None:
-    """Propagate an admitted verified-input, first-order implicit-solution network."""
-    from .solution_stability import load_and_run_implicit_solution_stability
-
-    if not evidence_bundle.is_file():
-        raise typer.BadParameter(
-            f"Solution evidence bundle not found: {evidence_bundle}",
-            param_hint="--evidence-bundle",
-        )
-    run_dir = create_run_directory(output_dir, name or "solution-stability")
-    result = load_and_run_implicit_solution_stability(
-        evidence_bundle, run_dir, profile_points=profile_points,
-    )
-    typer.echo(f"Solution lane status: {result['status']}")
-    if result.get("estimated_time_to_retention_seconds") is not None:
-        typer.echo(f"Verified conditional t95: {result['estimated_time_to_retention_seconds']:.8g} s")
-    if result.get("reason"):
-        typer.echo(f"Reason: {result['reason']}", err=True)
-    typer.echo(f"Result JSON: {result['result_json']}")
-    if result["status"] in {"invalid_or_incomplete_evidence", "outside_method_applicability", "numerical_failure"}:
-        raise typer.Exit(code=2)
-
-
-@app.command(name="solution-path-verify")
-def solution_path_verify(
-    request: Annotated[Path, typer.Option(help="JSON candidate-path request: a restricted unimolecular stability network with sourced uncertainty, or a conditional one-/two-molecule coefficient request with physical solution conditions only.")],
-    output_dir: Annotated[Path, typer.Option(help="Parent directory for retained solvent-consistent ORCA path evidence.")] = Path("runs"),
-    name: Annotated[Optional[str], typer.Option(help="Name used for the run directory.")] = None,
-    execute: Annotated[bool, typer.Option(help="Execute endpoint, NEB-TS, TS-frequency, and IRC jobs; otherwise prepare atom-mapped endpoint structures only.")] = False,
-    cores: Annotated[int, typer.Option(min=1, help="ORCA cores for each calculation.")] = 1,
-    method_profile: Annotated[str, typer.Option(help="Named ORCA profile; must exactly match environment.electronic_structure_profile in the request.")] = "b3lyp-def2-svp",
-    timeout_seconds: Annotated[float, typer.Option(min=1, help="Timeout for each individual ORCA job.")] = 14400.0,
-    orientations: Annotated[int, typer.Option(min=1, max=12, help="Bounded independent endpoint orientations.")] = 3,
-    neb_images: Annotated[int, typer.Option(min=3, help="Movable ORCA NEB-TS images per orientation.")] = 8,
-) -> None:
-    """Prepare/verify a solution path; retain conditional coefficients or a strict bundle."""
-    from .solution_path_verification import load_and_run_implicit_solution_path_verification
-
-    if not request.is_file():
-        raise typer.BadParameter(
-            f"Solution path request not found: {request}", param_hint="--request",
-        )
-    run_dir = create_run_directory(output_dir, name or "solution-path-verification")
-    result = load_and_run_implicit_solution_path_verification(
-        request, run_dir, execute=execute, ncores=cores,
-        method_profile_name=method_profile, timeout_seconds=timeout_seconds,
-        orientations=orientations, neb_images=neb_images,
-    )
-    typer.echo(f"Solution path status: {result['status']}")
-    typer.echo(f"Result JSON: {result['result_json']}")
-    if result.get("verified_bundle"):
-        typer.echo(f"Verified solution bundle: {result['verified_bundle']}")
-    for packet in result.get("rate_coefficients") or []:
-        claim = packet["rate_claim"]
-        typer.echo(f"Conditional {claim['direction']} coefficient: {claim['rate_constant']:.6g} {claim['rate_units']}")
-        typer.echo(f"Coefficient evidence: {packet['production_json']}")
-    if result.get("reason"):
-        typer.echo(f"Reason: {result['reason']}")
-    if result["status"] not in {
-        "prepared", "verified_bundle_emitted",
-        "verified_bundle_emitted_observable_unresolved",
-        "conditional_rate_coefficients_emitted",
-    }:
-        raise typer.Exit(code=2)
-
-
-@app.command(name="solution-verify-session")
-def solution_verify_session(
-    request: Annotated[Path, typer.Option(help="Immutable JSON request containing the solution environment, candidate network, t95 convergence policy, and compute budget.")],
-    session_dir: Annotated[Path, typer.Option(help="Exact append-only session directory; reuse this directory to resume the same immutable request.")],
-    execute: Annotated[bool, typer.Option(help="Run the bounded one-reaction-at-a-time ORCA verification loop; otherwise retain only the next allocation decision.")] = False,
-    cores: Annotated[int, typer.Option(min=1, help="ORCA cores for each selected path calculation.")] = 1,
-) -> None:
-    """Prepare, execute, or resume an observable-conditioned solution session."""
-    from .solution_verification_session import load_and_run_solution_verification_session
-
-    if not request.is_file():
-        raise typer.BadParameter(
-            f"Solution verification session request not found: {request}",
-            param_hint="--request",
-        )
-    result = load_and_run_solution_verification_session(
-        request, session_dir, execute=execute, ncores=cores,
-    )
-    typer.echo(f"Solution verification session: {result['status']}")
-    typer.echo(f"Result JSON: {result['result_json']}")
-    if result.get("selected_candidate_id"):
-        typer.echo(f"Selected candidate: {result['selected_candidate_id']}")
-    if result.get("verified_bundle"):
-        typer.echo(f"Verified solution bundle: {result['verified_bundle']}")
-    if result.get("reason"):
-        typer.echo(f"Reason: {result['reason']}")
-    if result["status"] not in {"prepared", "prediction_converged"}:
-        raise typer.Exit(code=2)
-
-
-@app.command(name="rmg-compare")
-def rmg_compare(
-    smiles: Annotated[str, typer.Option(help="SMILES input run through both RMG installations.")],
-    output_dir: Annotated[Path, typer.Option(help="Parent directory for comparison runs.")] = Path("runs"),
-    name: Annotated[Optional[str], typer.Option(help="Name used for the comparison directory.")] = None,
-    rmg3_env: Annotated[str, typer.Option(help="Conda environment containing the established RMG baseline.")] = "rmg_env",
-    rmg4_env: Annotated[str, typer.Option(help="Conda environment containing RMG 4.")] = "rmg4_env",
-    scenario: Annotated[str, typer.Option(help="Identical declared scenario for both runs.")] = "ambient-air-gas-screen",
-    screen_tier: Annotated[str, typer.Option(help="Identical RMG resource tier for both runs.")] = "quick-screen",
-    temperature: Annotated[float, typer.Option(min=1.0)] = 298.15,
-    pressure: Annotated[float, typer.Option(min=0.001)] = 1.0,
-    target_duration_hours: Annotated[float, typer.Option(min=0.001)] = 24.0,
-    retention_fraction: Annotated[float, typer.Option(min=0.01, max=0.9999)] = 0.95,
-) -> None:
-    """Compare RMG 3 and RMG 4 under one retained, matched contract."""
-    from .rmg_compare import compare_rmg_versions
-
-    run_dir = create_run_directory(output_dir, name or "rmg-compare")
-    result = compare_rmg_versions(
-        smiles, run_dir, rmg3_env=rmg3_env, rmg4_env=rmg4_env, scenario=scenario,
-        screen_tier=screen_tier, temperature=temperature, pressure=pressure,
-        target_duration_hours=target_duration_hours, retention_fraction=retention_fraction,
-    )
-    typer.echo(f"RMG comparison completed: {run_dir}")
-    for item in result["runs"]:
-        typer.echo(f"{item['label']}: RMG {item['version']['version'] or 'unknown'}, {item['status']}, {item['wall_seconds']:.1f}s")
-    typer.echo(f"Result JSON: {result['result_json']}")
-
-
-@app.command(name="photostability-screen")
-def photostability_screen(
-    smiles: Annotated[str, typer.Option(help="SMILES input for a TD-DFT sunlight-absorption screen.")],
-    output_dir: Annotated[Path, typer.Option(help="Parent directory for retained photophysics runs.")] = Path("runs"),
-    name: Annotated[Optional[str], typer.Option(help="Name used for the run directory.")] = None,
-    charge: Annotated[int, typer.Option()] = 0,
-    multiplicity: Annotated[int, typer.Option(min=1)] = 1,
-    cores: Annotated[int, typer.Option(min=1)] = 1,
-    nroots: Annotated[int, typer.Option(min=1, help="Number of TD-DFT roots to calculate.")] = 20,
-    sunlight_spectrum: Annotated[Optional[Path], typer.Option(help="Declared spectrum CSV: wavelength_nm,irradiance_W_m2_nm.")] = None,
-) -> None:
-    """Screen whether TD-DFT predicts bright transitions in the solar window."""
-    from .photophysics import run_photostability_screen
-
-    if sunlight_spectrum and not sunlight_spectrum.is_file():
-        raise typer.BadParameter(f"Sunlight spectrum not found: {sunlight_spectrum}")
-    run_dir = create_run_directory(output_dir, name or "photostability")
-    result = run_photostability_screen(smiles, run_dir, charge=charge, multiplicity=multiplicity,
-                                       ncores=cores, nroots=nroots, sunlight_csv=sunlight_spectrum)
-    typer.echo(f"Photostability screen: {run_dir}")
-    typer.echo(f"Assessment: {result['assessment']}")
-    typer.echo(f"TD-DFT status: {result['status']}")
-    typer.echo(f"Result JSON: {result['result_json']}")
-
-
-@app.command(name="computational-light")
-def computational_light(
-    smiles: Annotated[str, typer.Option(help="SMILES input for the bounded computational sunlight model.")],
-    sunlight_spectrum: Annotated[Path, typer.Option(help="Source spectrum CSV: wavelength_nm,irradiance_W_m2_nm.")] = Path("references/astm-g173-am15g.csv"),
-    output_dir: Annotated[Path, typer.Option()] = Path("runs"),
-    name: Annotated[Optional[str], typer.Option()] = None,
-    rmg_env: Annotated[Optional[str], typer.Option(help="RMG environment used to write compatible local libraries.")] = "rmg_env",
-    charge: Annotated[int, typer.Option()] = 0,
-    multiplicity: Annotated[int, typer.Option(min=1)] = 1,
-    cores: Annotated[int, typer.Option(min=1)] = 1,
-    nroots: Annotated[int, typer.Option(min=1)] = 16,
-    simulate: Annotated[bool, typer.Option(help="Propagate each generated photon profile through bounded RMG.")] = True,
-    scenario: Annotated[str, typer.Option(help="RMG condition used when --simulate is enabled.")] = "ambient-air-gas-screen",
-    target_duration_hours: Annotated[float, typer.Option(min=0.001)] = 24.0,
-) -> None:
-    """Generate low/central/high photon reactions from bounded ORCA calculations."""
-    from .computational_light import run_computational_light_model, simulate_computational_light_profiles
-
-    if not sunlight_spectrum.is_file():
-        raise typer.BadParameter(f"Sunlight spectrum not found: {sunlight_spectrum}")
-    run_dir = create_run_directory(output_dir, name or "computational-light")
-    result = run_computational_light_model(smiles, run_dir, sunlight_spectrum=sunlight_spectrum,
-                                           rmg_env=rmg_env, charge=charge, multiplicity=multiplicity,
-                                           ncores=cores, nroots=nroots)
-    typer.echo(f"Computational light model: {run_dir}")
-    typer.echo(f"Status: {result['status']}")
-    for profile, values in result.get("profiles", {}).items():
-        typer.echo(f"{profile}: {len(values['channels'])} generated photon channel(s)")
-    if simulate and result["status"] == "completed":
-        kinetics = simulate_computational_light_profiles(result, run_dir / "rmg-profiles", rmg_env=rmg_env,
-                                                          scenario=scenario, target_duration_hours=target_duration_hours)
-        for profile, values in kinetics["profiles"].items():
-            typer.echo(f"{profile} t95: {values['estimated_time_to_retention_seconds']}")
-        typer.echo(f"Kinetic profiles: {kinetics['result_json']}")
-    typer.echo(f"Result JSON: {result['result_json']}")
-
-
-@app.command(name="arkane-route")
-def arkane_route(
-    label: Annotated[str, typer.Option(help="Verified elementary-route label.")],
-    reactant_label: Annotated[str, typer.Option()],
-    reactant_smiles: Annotated[str, typer.Option()],
-    reactant_orca: Annotated[Path, typer.Option(help="Completed reactant ORCA output.")],
-    product: Annotated[list[str], typer.Option(help="Repeat LABEL:SMILES:ORCA_OUTPUT for each product.")],
-    transition_state_orca: Annotated[Path, typer.Option(help="Completed TS ORCA output with one imaginary mode.")],
-    output_dir: Annotated[Path, typer.Option()] = Path("runs"),
-    name: Annotated[Optional[str], typer.Option()] = None,
-    temperatures: Annotated[str, typer.Option(help="Comma-separated temperature grid in K.")] = "298.15",
-    pressures: Annotated[str, typer.Option(help="Comma-separated pressure grid in bar.")] = "1e-6,1.0",
-    bath_gas: Annotated[str, typer.Option(help="Comma-separated NAME:FRACTION entries.")] = "nitrogen:1.0",
-    rmg_env: Annotated[Optional[str], typer.Option()] = "rmg_env",
-) -> None:
-    """Calculate pressure-dependent kinetics from verified ORCA route artifacts."""
-    from .arkane_runner import ArkaneRouteSpec, run_arkane_route
-
-    def parse_product(value: str) -> tuple[str, str, Path]:
-        fields = value.split(":", 2)
-        if len(fields) != 3:
-            raise typer.BadParameter("Each --product must be LABEL:SMILES:ORCA_OUTPUT")
-        return fields[0], fields[1], Path(fields[2])
-    def parse_grid(value: str) -> tuple[float, ...]:
-        try:
-            values = tuple(float(item) for item in value.split(",") if item)
-        except ValueError as error:
-            raise typer.BadParameter("Grid values must be comma-separated numbers") from error
-        if not values or any(item <= 0 for item in values):
-            raise typer.BadParameter("Grid values must be positive")
-        return values
-    try:
-        products = [parse_product(value) for value in product]
-        gases = tuple((item.split(":", 1)[0], float(item.split(":", 1)[1])) for item in bath_gas.split(","))
-        spec = ArkaneRouteSpec(
-            label=label, reactant_label=reactant_label, reactant_smiles=reactant_smiles,
-            reactant_orca_output=reactant_orca, product_labels=tuple(item[0] for item in products),
-            product_smiles=tuple(item[1] for item in products), product_orca_outputs=tuple(item[2] for item in products),
-            transition_state_orca_output=transition_state_orca, temperatures_K=parse_grid(temperatures),
-            pressures_bar=parse_grid(pressures), bath_gas=gases,
-        )
-    except (ValueError, IndexError) as error:
-        raise typer.BadParameter(str(error)) from error
-    run_dir = create_run_directory(output_dir, name or "arkane-route")
-    result = run_arkane_route(spec, run_dir, rmg_env=rmg_env)
-    typer.echo(f"Arkane route status: {result['status']}")
-    typer.echo(f"Artifacts: {run_dir}")
-
 
 if __name__ == "__main__":
     app()

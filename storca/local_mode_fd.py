@@ -17,6 +17,7 @@ import numpy as np
 from src.inputgen import create_orca_gradient_input
 from src.orca_runner import find_orca, run_orca, validate_orca_output
 from .environment_refinement import parse_orca_engrad
+from .spectroscopy_runtime import SpectroscopyRuntime
 
 
 LOCAL_MODE_SCHEMA_VERSION = 1
@@ -42,6 +43,7 @@ class LocalModeFiniteDifferenceConfig:
     displacement_steps_angstrom: tuple[float, float] = (0.005, 0.010)
     maximum_frequency_step_disagreement_cm_1: float = 20.0
     maximum_negative_curvature_hartree_per_bohr2: float = -1.0e-8
+    maximum_estimated_stationary_shift_angstrom: float = 0.002
 
 
 @dataclass(frozen=True)
@@ -260,6 +262,8 @@ def projected_local_mode_from_differences(
     )
     return {
         "step_angstrom": step_angstrom,
+        "projected_gradient_midpoint_hartree_per_bohr":
+            (generalized_force(gradients[0]) + generalized_force(gradients[1])) / 2,
         "curvature_hartree_per_bohr2": curvature,
         "reduced_mass_u": reduced_mass_u,
         "frequency_cm-1": frequency,
@@ -268,7 +272,8 @@ def projected_local_mode_from_differences(
     }
 
 
-def _richardson_result(coarse: dict, fine: dict, maximum_disagreement: float) -> dict:
+def _richardson_result(coarse: dict, fine: dict, maximum_disagreement: float,
+                       maximum_stationary_shift: float = 0.002) -> dict:
     if fine["step_angstrom"] >= coarse["step_angstrom"]:
         raise ValueError("Richardson local-mode steps must be supplied coarse then fine")
     extrapolated_curvature = (4.0 * fine["curvature_hartree_per_bohr2"] - coarse["curvature_hartree_per_bohr2"]) / 3.0
@@ -285,6 +290,15 @@ def _richardson_result(coarse: dict, fine: dict, maximum_disagreement: float) ->
     ) / 3.0
     dipole_debye_per_angstrom = dipole * DEBYE_PER_ATOMIC_DIPOLE / ANGSTROM_PER_BOHR
     intensity = IR_INTENSITY_CONVERSION_KM_MOL * float(np.dot(dipole_debye_per_angstrom, dipole_debye_per_angstrom)) / reduced_mass
+    if not math.isfinite(maximum_stationary_shift) or maximum_stationary_shift <= 0:
+        raise ValueError("Invalid local-coordinate stationarity tolerance")
+    midpoint_key = "projected_gradient_midpoint_hartree_per_bohr"
+    gradient_zero = ((4*float(fine[midpoint_key])-float(coarse[midpoint_key]))/3
+                     if midpoint_key in fine and midpoint_key in coarse else None)
+    estimated_shift = (-gradient_zero/extrapolated_curvature*ANGSTROM_PER_BOHR
+                       if gradient_zero is not None and extrapolated_curvature > 0 else None)
+    stationary = (estimated_shift is not None and math.isfinite(estimated_shift)
+                  and abs(estimated_shift) <= maximum_stationary_shift)
     return {
         "frequency_cm-1": frequency,
         "intensity_km_mol": intensity,
@@ -294,6 +308,11 @@ def _richardson_result(coarse: dict, fine: dict, maximum_disagreement: float) ->
             "passed" if disagreement <= maximum_disagreement else "failed"
         ),
         "step_results": [coarse, fine],
+        "projected_gradient_at_origin_hartree_per_bohr": gradient_zero,
+        "estimated_stationary_shift_angstrom": estimated_shift,
+        "maximum_estimated_stationary_shift_angstrom": maximum_stationary_shift,
+        "stationarity_status": "passed" if stationary else "failed",
+        "stationarity_scope": "Local linearized force-root estimate;not a full-Hessian minimum or equilibrium-ensemble validation",
     }
 
 
@@ -348,6 +367,88 @@ def validate_local_modes_against_harmonic_subspace(
     }
 
 
+def replay_retained_local_modes(result_path: Path) -> dict:
+    """Recompute retained FD results from native files, with no executable calls."""
+    result_path = Path(result_path).resolve()
+    result = json.loads(result_path.read_text())
+    contract_path = Path(result["calculation_contract"])
+    if not contract_path.is_absolute():
+        # The generator writes the contract beside the result. Older receipts
+        # recorded the caller's relative job directory as part of the name.
+        contract_path = result_path.parent / contract_path.name
+    hashes = result.get("artifact_hashes") or {}
+    if not hashes or str(contract_path.resolve()) not in hashes:
+        raise ValueError("Local modes need bound native artifact hashes")
+    def bound(path):
+        path = Path(path).resolve()
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != hashes.get(str(path)):
+            raise ValueError(f"Missing or changed local-mode source: {path}")
+        return path
+    contract = json.loads(bound(contract_path).read_text())
+    source = bound(result_path.parent / "input.xyz")
+    if hashlib.sha256(source.read_bytes()).hexdigest() != contract["input_xyz_sha256"]:
+        raise ValueError("Local-mode geometry contract mismatch")
+    symbols, coordinates, _ = _read_xyz(source)
+    config = LocalModeFiniteDifferenceConfig(**contract["configuration"])
+    steps = sorted(config.displacement_steps_angstrom)
+    if len(steps) != 2 or not math.isclose(steps[1], 2 * steps[0], rel_tol=1e-10):
+        raise ValueError("Unsupported Richardson steps")
+    computed = []
+    for index, bond in enumerate(contract["bonds"]):
+        heavy, hydrogen = int(bond["heavy_atom"]), int(bond["hydrogen_atom"])
+        per_step = []
+        for step in reversed(steps):
+            values = {}
+            for sign in (-1, 1):
+                folder = result_path.parent / f"bond-{index:03d}" / f"step-{step:.6f}-{'plus' if sign > 0 else 'minus'}"
+                expected, displacement = local_stretch_displacement(symbols, coordinates, heavy, hydrogen, sign * step)
+                actual_symbols, actual, _ = _read_xyz(bound(folder / "geometry.xyz"))
+                if actual_symbols != symbols or not np.allclose(actual, expected, rtol=0, atol=1e-9):
+                    raise ValueError("Retained displacement differs from FD contract")
+                input_text = bound(folder / "gradient.inp").read_text()
+                keywords = " ".join(line.strip()[1:] for line in input_text.splitlines()
+                                    if line.strip().startswith("!"))
+                tokens = {token.lower() for token in keywords.split()}
+                required = {str(token).lower() for token in contract["method_keywords"]}
+                if not required.issubset(tokens) or "engrad" not in tokens:
+                    raise ValueError("Retained gradient method differs from FD contract")
+                geometry_reference = re.search(r"\*\s*xyzfile\s+([-+]?\d+)\s+(\d+)\s+([^\s]+)", input_text, re.I)
+                if (not geometry_reference or int(geometry_reference[1]) != contract["charge"]
+                        or int(geometry_reference[2]) != contract["multiplicity"]
+                        or geometry_reference[3].strip('"') != "geometry.xyz"):
+                    raise ValueError("Retained gradient state or geometry reference differs from FD contract")
+                output = bound(folder / "gradient.out")
+                gradient = bound(folder / "gradient.engrad")
+                if not validate_orca_output(output)["normal_termination"]:
+                    raise ValueError("Retained gradient lacks normal termination")
+                embedding = contract.get("electrostatic_embedding")
+                if bool(re.search(r"%pointcharges\b", input_text, re.I)) != bool(embedding):
+                    raise ValueError("Retained gradient embedding differs from FD contract")
+                if embedding and hashlib.sha256(bound(folder / "embedding.pc").read_bytes()).hexdigest() != embedding["point_charge_sha256"]:
+                    raise ValueError("Retained point charges differ from contract")
+                values[sign] = (np.asarray(parse_orca_engrad(gradient)["gradient_hartree_per_bohr"]), parse_orca_dipole(output))
+            per_step.append(projected_local_mode_from_differences(
+                values[1][0], values[-1][0], values[1][1], values[-1][1],
+                unit_vector=np.asarray(displacement["unit_vector"]), heavy_atom=heavy,
+                hydrogen_atom=hydrogen, heavy_mass_u=displacement["heavy_mass_u"],
+                hydrogen_mass_u=displacement["hydrogen_mass_u"], step_angstrom=step))
+        mode = _richardson_result(per_step[0], per_step[1], config.maximum_frequency_step_disagreement_cm_1,
+                                  config.maximum_estimated_stationary_shift_angstrom)
+        if (mode["curvature_hartree_per_bohr2"] <= config.maximum_negative_curvature_hartree_per_bohr2
+                or mode["frequency_cm-1"] <= 0 or mode["displacement_stability_status"] != "passed"
+                or mode["stationarity_status"] != "passed"):
+            raise ValueError("Retained local mode fails displacement or stationarity validation")
+        stored = result["modes"][index]
+        if stored.get("bond") != bond or any(not math.isclose(float(stored[key]), float(mode[key]), rel_tol=1e-8, abs_tol=1e-8)
+                                                for key in ("frequency_cm-1", "intensity_km_mol")):
+            raise ValueError("Stored local mode differs from recomputed native differences")
+        computed.append({**mode, "bond": bond, "status": "validated"})
+    if not computed or len(computed) != len(result["modes"]):
+        raise ValueError("Incomplete retained local-mode set")
+    return {"status": "verified", "modes": computed, "artifact_hashes": hashes,
+            "calculation_contract": contract}
+
+
 def calculate_orca_local_modes(
     xyz_path: Path, bonds: Iterable[dict], job_dir: Path, *, hard_orca_invocation_cap: int,
     charge: int = 0, multiplicity: int = 1, ncores: int = 1,
@@ -356,9 +457,12 @@ def calculate_orca_local_modes(
     orca_ledger_path: Path | None = None,
     ledger_namespace: str = "",
     point_charge_file: Path | None = None,
+    campaign_runtime: SpectroscopyRuntime | None = None,
 ) -> dict:
     """Run cached ±gradient calculations and return validated local modes."""
     resolved = config or LocalModeFiniteDifferenceConfig()
+    if type(ncores) is not int or ncores < 1:
+        raise ValueError("Local-mode core count must be a positive integer")
     if ncores > 1 and shutil.which("mpirun") is None:
         raise RuntimeError(
             "Parallel ORCA local modes require mpirun on PATH; refusing to consume "
@@ -367,6 +471,8 @@ def calculate_orca_local_modes(
     steps = tuple(sorted({float(value) for value in resolved.displacement_steps_angstrom}))
     if len(steps) != 2 or steps[0] <= 0:
         raise ValueError("Local-mode validation requires two positive displacement sizes")
+    if not math.isclose(steps[1], 2 * steps[0], rel_tol=1e-10):
+        raise ValueError("Richardson local-mode extrapolation requires a 2:1 displacement ratio")
     xyz_path, job_dir = Path(xyz_path), Path(job_dir)
     job_dir.mkdir(parents=True, exist_ok=True)
     source = xyz_path.read_bytes()
@@ -377,11 +483,14 @@ def calculate_orca_local_modes(
     input_xyz.write_bytes(source)
     symbols, coordinates, _ = _read_xyz(input_xyz)
     bonds = [dict(item) for item in bonds]
+    maxcore = (int(0.75 * campaign_runtime.budget.maximum_memory_bytes / 1_000_000 / ncores)
+               if campaign_runtime is not None else None)
     contract = {
         "schema_version": LOCAL_MODE_SCHEMA_VERSION,
         "kind": "orca_projected_local_mode_finite_differences",
         "input_xyz_sha256": hashlib.sha256(source).hexdigest(),
         "orca_executable": str(Path(find_orca()).resolve()),
+        "orca_executable_sha256": hashlib.sha256(Path(find_orca()).read_bytes()).hexdigest(),
         "charge": int(charge), "multiplicity": int(multiplicity), "ncores": int(ncores),
         "method_keywords": list(method_keywords or ["B3LYP", "def2-SVP", "NoAutoStart"]),
         "bonds": bonds,
@@ -390,6 +499,7 @@ def calculate_orca_local_modes(
             "displacement_steps_angstrom": list(resolved.displacement_steps_angstrom),
         },
         "orca_invocations_required": 4 * len(bonds),
+        "maxcore_mb_per_rank": maxcore,
         "electrostatic_embedding": (
             {
                 "point_charge_sha256": hashlib.sha256(point_charge_source).hexdigest(),
@@ -401,7 +511,14 @@ def calculate_orca_local_modes(
     if contract_path.is_file() and json.loads(contract_path.read_text()) != contract:
         raise RuntimeError("Retained local-mode calculation has a different contract")
     if contract_path.is_file() and result_path.is_file():
-        return json.loads(result_path.read_text())
+        retained = json.loads(result_path.read_text())
+        hashes = retained.get("artifact_hashes") or {}
+        if not hashes or any(not Path(p).is_file() or hashlib.sha256(Path(p).read_bytes()).hexdigest() != digest
+                             for p, digest in hashes.items()):
+            raise RuntimeError("Retained local modes lack matching source/output hashes; audit before reuse")
+        # Reparse retained gradients/dipoles and recompute the finite differences
+        # below. Hashes alone do not prove that stored derived frequencies are
+        # consistent with the native outputs.
     contract_path.write_text(json.dumps(contract, indent=2, sort_keys=True) + "\n")
     ledger = OrcaInvocationLedger(
         orca_ledger_path or (job_dir / "orca-invocations.json"),
@@ -421,6 +538,10 @@ def calculate_orca_local_modes(
         if not ledger.is_completed(logical_id, input_hash):
             unfinished += 1
     ledger.require_capacity(unfinished)
+    if unfinished:
+        if campaign_runtime is None:
+            raise RuntimeError("Uncached spectroscopy gradients require a shared campaign runtime")
+        campaign_runtime.require_capacity(unfinished)
 
     collected: dict[tuple[int, float, int], tuple[np.ndarray, np.ndarray]] = {}
     for bond_index, bond, step, sign in logical_jobs:
@@ -443,6 +564,7 @@ def calculate_orca_local_modes(
             geometry, charge=charge, multiplicity=multiplicity, label="gradient",
             ncores=ncores, method_keywords=method_keywords,
             point_charge_file=calculation_point_charges,
+            maxcore_mb_per_rank=maxcore,
         )
         input_hash = hashlib.sha256(gradient_input.read_bytes()).hexdigest()
         prefix = f"{ledger_namespace}:" if ledger_namespace else ""
@@ -451,7 +573,9 @@ def calculate_orca_local_modes(
         invocation_id = ledger.begin(logical_id, input_hash)
         if invocation_id is not None:
             try:
-                run_orca(gradient_input)
+                if campaign_runtime is None:
+                    raise RuntimeError("Shared spectroscopy campaign runtime is required")
+                campaign_runtime.run_orca_gradient(gradient_input, ncores=ncores)
                 ledger.finish(invocation_id)
             except Exception as error:
                 ledger.finish(invocation_id, error=str(error))
@@ -480,6 +604,7 @@ def calculate_orca_local_modes(
         result = _richardson_result(
             per_step[0], per_step[1],
             resolved.maximum_frequency_step_disagreement_cm_1,
+            resolved.maximum_estimated_stationary_shift_angstrom,
         )
         curvature_ok = result["curvature_hartree_per_bohr2"] > resolved.maximum_negative_curvature_hartree_per_bohr2
         result.update({
@@ -489,6 +614,7 @@ def calculate_orca_local_modes(
             "status": (
                 "validated" if curvature_ok and result["frequency_cm-1"] > 0
                 and result["displacement_stability_status"] == "passed"
+                and result["stationarity_status"] == "passed"
                 else "failed_validation"
             ),
         })
@@ -499,8 +625,14 @@ def calculate_orca_local_modes(
         "status": "completed" if mode_results and all(item["status"] == "validated" for item in mode_results) else "failed_validation",
         "population_interpretation": "representative_local_properties_not_populations",
         "modes": mode_results,
-        "calculation_contract": str(contract_path),
+        "calculation_contract": str(contract_path.resolve()),
         "orca_invocation_ledger": str(ledger.path),
+        "campaign_runtime": str(campaign_runtime.path) if campaign_runtime else None,
+        "artifact_hashes": {
+            str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in [contract_path, input_xyz, *job_dir.glob("bond-*/step-*/*")]
+            if p.is_file() and p.suffix in {".json", ".xyz", ".inp", ".out", ".engrad", ".pc"}
+        },
     }
     result_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
     return payload

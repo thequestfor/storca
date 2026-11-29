@@ -14,7 +14,7 @@ IR_CONDITION_SCHEMA_VERSION = 1
 IR_REFERENCE_SCHEMA_VERSION = 2
 SUPPORTED_PHASES = {"gas", "solution", "liquid", "solid", "unspecified"}
 SUPPORTED_MEASUREMENTS = {"atr", "transmission", "gas-cell", "unspecified"}
-SUPPORTED_PARTITIONS = {"training", "validation", "holdout", "development_unassigned"}
+SUPPORTED_PARTITIONS = {"training", "validation", "uncertainty_calibration", "holdout", "development_unassigned"}
 
 
 def _optional_positive(name: str, value: float | None) -> float | None:
@@ -237,6 +237,85 @@ def condition_compatibility(predicted: Mapping, reference: Mapping) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class IntrinsicIRCondition:
+    """Sample and spectral-processing contract; no fictitious optical path.
+
+    This is a separate schema from measured-trace conditions. Optical constants
+    and absorption coefficients are distinct observables even at identical
+    sample conditions; conversion must be explicit in reference provenance.
+    """
+
+    observable: str
+    phase: str
+    composition: Mapping[str, float]
+    temperature_K: float | None = None
+    pressure_bar: float | None = None
+    resolution_cm_1: float | None = None
+    apodization: str | None = None
+    schema_version: int = 1
+
+    def __post_init__(self) -> None:
+        if self.schema_version != 1:
+            raise ValueError("Unsupported intrinsic IR condition schema")
+        if self.observable not in {"napierian_absorption_coefficient_cm-1",
+                                   "decadic_absorption_coefficient_cm-1",
+                                   "refractive_index_n", "absorption_index_k"}:
+            raise ValueError("Unsupported intrinsic IR observable")
+        # Reuse sample validation, without inventing measurement parameters.
+        sample = ExperimentalCondition(
+            phase=self.phase, composition=self.composition,
+            measurement=MeasurementCondition("unspecified"),
+            temperature_K=self.temperature_K, pressure_bar=self.pressure_bar,
+        )
+        object.__setattr__(self, "phase", sample.phase)
+        object.__setattr__(self, "composition", dict(sample.composition))
+        object.__setattr__(self, "temperature_K", sample.temperature_K)
+        object.__setattr__(self, "pressure_bar", sample.pressure_bar)
+        object.__setattr__(self, "resolution_cm_1", _optional_positive("Resolution", self.resolution_cm_1))
+        object.__setattr__(self, "apodization", _optional_text(self.apodization))
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def intrinsic_condition_compatibility(predicted: Mapping, reference: Mapping) -> dict:
+    """Strict coefficient/optical-constant comparison, independent of path length.
+
+    Missing pressure remains missing; this function does not silently invent an
+    ambient-pressure assumption for a reference. Sensitivity-based relaxation
+    requires a separately versioned scientific policy.
+    """
+    left = IntrinsicIRCondition(**dict(predicted)).as_dict()
+    right = IntrinsicIRCondition(**dict(reference)).as_dict()
+    mismatches, unknown = [], []
+    for key in ("phase", "observable", "temperature_K", "pressure_bar",
+                "resolution_cm_1", "apodization"):
+        a, b = left[key], right[key]
+        if a in (None, "", "unspecified") or b in (None, "", "unspecified"):
+            unknown.append(key)
+        elif key == "temperature_K":
+            if abs(a - b) > 2.0:
+                mismatches.append(key)
+        elif key in {"pressure_bar", "resolution_cm_1"}:
+            if not math.isclose(a, b, rel_tol=0.02, abs_tol=1e-6):
+                mismatches.append(key)
+        elif str(a).lower() != str(b).lower():
+            mismatches.append(key)
+    a, b = left["composition"], right["composition"]
+    if not a or not b:
+        unknown.append("composition")
+    elif set(a) != set(b) or any(
+        not math.isclose(a[k] / sum(a.values()), b[k] / sum(b.values()), abs_tol=0.02)
+        for k in set(a) & set(b)
+    ):
+        mismatches.append("composition")
+    status = "incompatible" if mismatches else "insufficient_metadata" if unknown else "compatible"
+    return {"status": status, "quantitative_comparison_allowed": status == "compatible",
+            "mismatches": mismatches, "unknown_or_unspecified": unknown,
+            "comparison_scope": "intrinsic_observable"}
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with Path(path).open("rb") as handle:
@@ -272,6 +351,7 @@ def validate_reference_entry(entry: Mapping, root: Path) -> dict:
 def assert_partition_separation(entries: list[Mapping]) -> None:
     ids: set[str] = set()
     identities: dict[str, str] = {}
+    groups: dict[str, str] = {}
     for entry in entries:
         entry_id = str(entry["id"])
         if entry_id in ids:
@@ -280,6 +360,12 @@ def assert_partition_separation(entries: list[Mapping]) -> None:
         partition = str(entry.get("partition", "development_unassigned"))
         identity = str(entry.get("canonical_identity") or entry.get("smiles"))
         previous = identities.get(identity)
-        if previous and previous != partition and "development_unassigned" not in {previous, partition}:
+        if previous and previous != partition:
             raise ValueError(f"Chemical identity {identity} occurs in multiple benchmark partitions")
         identities[identity] = partition
+        group = entry.get("chemical_group")
+        if group:
+            previous_group = groups.get(str(group))
+            if previous_group and previous_group != partition:
+                raise ValueError(f"Chemical group {group} occurs in multiple benchmark partitions")
+            groups[str(group)] = partition

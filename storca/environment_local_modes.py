@@ -100,6 +100,7 @@ def run_environment_local_mode_fallbacks(
     run_dir: Path, *, maximum_orca_invocations: int, ncores: int = 1,
     method_keywords: list[str] | None = None,
     progress=None,
+    campaign_runtime=None,
 ) -> dict:
     """Execute selected local modes and retain a run-level process ledger."""
     run_dir = Path(run_dir)
@@ -134,6 +135,7 @@ def run_environment_local_mode_fallbacks(
                 ncores=ncores, method_keywords=method_keywords,
                 orca_ledger_path=ledger_path,
                 ledger_namespace=f"environment-{position:03d}",
+                campaign_runtime=campaign_runtime,
             )
             results.append({
                 **job, "status": result["status"],

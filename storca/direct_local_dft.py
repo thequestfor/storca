@@ -13,12 +13,17 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import tempfile
 from typing import Iterable
 
 import numpy as np
 
+# NumPy 1.24+ is supported; trapezoid was introduced in 2.0.
+_trapezoid = getattr(np, "trapezoid", None) or np.trapz
+
 from .experimental_ir import apply_measurement_response, resolve_experimental_profile
-from .local_mode_fd import calculate_orca_local_modes
+from .local_mode_fd import calculate_orca_local_modes, replay_retained_local_modes
+from .ir_contracts import condition_compatibility
 from .spectrum import format_spectrum, write_spectrum_csv
 
 
@@ -97,7 +102,9 @@ def run_six_representative_direct_local_dft(
     run_dir: Path, *, maximum_additional_orca_invocations: int = 24,
     ncores: int = 8, method_keywords: list[str] | None = None,
     nist_reference_csv: Path | None = None, baseline_spectrum_csv: Path | None = None,
+    reference_condition: dict | None = None, baseline_condition: dict | None = None,
     progress=None,
+    campaign_runtime=None,
 ) -> dict:
     """Acquire representatives 4--6, then assemble all six; fail before ORCA on over-budget plans."""
     run_dir = Path(run_dir)
@@ -112,6 +119,11 @@ def run_six_representative_direct_local_dft(
     plan_path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
     if plan["status"] != "planned":
         return {**plan, "artifact": str(plan_path)}
+    required = plan["required_additional_orca_invocations"]
+    if required:
+        if campaign_runtime is None:
+            return {**plan, "status": "failed_closed_missing_campaign_runtime", "artifact": str(plan_path)}
+        campaign_runtime.require_capacity(required)
     ledger_path = run_dir / "direct-local-dft-orca-invocations.json"
     results = []
     failed_closed = False
@@ -126,6 +138,13 @@ def run_six_representative_direct_local_dft(
             progress(f"Direct local DFT representative {position}/6 on {ncores} cores")
         try:
             root = frequency_output.parent / "local-mode-finite-differences"
+            combined_path = root / "local-modes.json"
+            if job["orca_invocations"] == 0 and job["bonds"]:
+                cached = json.loads(combined_path.read_text())
+                _verify_direct_local_modes(combined_path, cached, xyz, job["bonds"])
+                conformers[position - 1]["local_mode_output"] = str(combined_path)
+                results.append({**job, "status": "reused_verified_artifact"})
+                continue
             completed_modes = []
             bond_results = []
             for bond_index, bond in enumerate(job["bonds"]):
@@ -135,10 +154,11 @@ def run_six_representative_direct_local_dft(
                     ncores=ncores, method_keywords=method_keywords,
                     orca_ledger_path=ledger_path,
                     ledger_namespace=f"direct-representative-{position:03d}-bond-{bond_index:03d}",
+                    campaign_runtime=campaign_runtime,
                 )
                 bond_results.append({
                     "bond_index": bond_index, "status": result["status"],
-                    "artifact": str(root / f"direct-bond-{bond_index:03d}" / "local-modes.json"),
+                    "artifact": str((root / f"direct-bond-{bond_index:03d}" / "local-modes.json").resolve()),
                 })
                 completed_modes.extend(result.get("modes") or [])
                 if result["status"] != "completed":
@@ -152,7 +172,6 @@ def run_six_representative_direct_local_dft(
                 "orca_invocation_ledger": str(ledger_path),
             }
             root.mkdir(parents=True, exist_ok=True)
-            combined_path = root / "local-modes.json"
             combined_path.write_text(json.dumps(combined, indent=2, sort_keys=True) + "\n")
             conformers[position - 1]["local_mode_output"] = str(combined_path)
             results.append({**job, "status": combined["status"], "bond_results": bond_results})
@@ -168,6 +187,8 @@ def run_six_representative_direct_local_dft(
         config=DirectLocalDFTConfig(expected_valid_local_modes=plan["acceptance_expected_total_modes"]),
         nist_reference_csv=nist_reference_csv,
         baseline_spectrum_csv=baseline_spectrum_csv,
+        reference_condition=reference_condition,
+        baseline_condition=baseline_condition,
     )
     report["acquisition"] = {
         "plan": str(plan_path), "orca_invocation_ledger": str(ledger_path), "results": results,
@@ -202,6 +223,45 @@ def _geometry_provenance(path: Path) -> dict:
         "sha256": hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None,
         "status": "retained" if path.is_file() else "missing",
     }
+
+
+def _direct_mode_receipts(local: Path, payload: dict) -> list[Path]:
+    """Use the exact native leaves of a single calculation or per-bond assembly."""
+    if payload.get("kind") != "orca_projected_local_modes_direct_ensemble_input":
+        return [local]
+    bond_results = payload.get("bond_results") or []
+    if not bond_results or len(bond_results) != len(payload.get("modes") or []):
+        raise ValueError("Incomplete combined direct local-mode receipt")
+    receipts = []
+    for index, bond_result in enumerate(bond_results):
+        expected = (local.parent / f"direct-bond-{index:03d}" / "local-modes.json").resolve()
+        recorded = Path(bond_result["artifact"]).resolve()
+        if bond_result["bond_index"] != index or recorded != expected:
+            raise ValueError("Unexpected per-bond direct local-mode receipt")
+        receipts.append(expected)
+    return receipts
+
+
+def _verify_direct_local_modes(local: Path, payload: dict, geometry: Path, bonds: list[dict]) -> dict:
+    """Replay native values and bind them to the requested geometry and bonds."""
+    local = local.resolve()
+    source_digest = hashlib.sha256(geometry.read_bytes()).hexdigest()
+    mode_rows = []
+    source_hashes = {}
+    for path in _direct_mode_receipts(local, payload):
+        source_hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+        native = replay_retained_local_modes(path)
+        if native["artifact_hashes"].get(str(path.parent / "input.xyz")) != source_digest:
+            raise ValueError("Local-mode reference geometry differs from representative")
+        native_rows = json.loads(path.read_text())["modes"]
+        if path != local and len(native_rows) != 1:
+            raise ValueError("Direct per-bond receipt must contain one mode")
+        mode_rows.extend(native_rows)
+        source_hashes.update(native["artifact_hashes"])
+    if (mode_rows != payload.get("modes") or [row.get("bond") for row in mode_rows] != bonds
+            or any(row.get("status") != "validated" for row in mode_rows)):
+        raise ValueError("Local-mode rows differ from verified requested bonds")
+    return source_hashes
 
 
 def collect_direct_local_modes(conformers: Iterable[dict]) -> list[dict]:
@@ -300,7 +360,12 @@ def _gaussian(grid: np.ndarray, center: float, fwhm: float) -> np.ndarray:
 def assemble_direct_local_dft(
     conformers: list[dict], *, config: DirectLocalDFTConfig | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[dict], dict]:
-    """Replace only harmonic O--H-region modes with validated direct modes."""
+    """Replace verified, unmixed O--H coordinates; preserve all other modes.
+
+    Frequency alone never identifies a replaceable mode. Missing Hessians,
+    stale geometries, ambiguous coordinates and coupled modes retain the
+    harmonic spectrum and refuse the corresponding local-mode replacement.
+    """
     resolved = config or DirectLocalDFTConfig()
     grid = np.arange(
         resolved.grid_min_cm_1,
@@ -309,16 +374,19 @@ def assemble_direct_local_dft(
     )
     signal = np.zeros_like(grid)
     rows = collect_direct_local_modes(conformers)
-    weights = np.asarray([
-        max(0.0, _finite(item.get("population_weight", item.get("weight", 0.0))))
-        for item in conformers
-    ])
-    if weights.sum() <= 0 and len(weights):
-        weights[:] = 1.0
-    if weights.sum() > 0:
-        weights /= weights.sum()
+    raw_weights = [item.get("population_weight", item.get("weight")) for item in conformers]
+    if any(isinstance(w, bool) or not isinstance(w, (int, float))
+           or not math.isfinite(w) or not 0 <= w <= 1 for w in raw_weights):
+        raise ValueError("Direct spectra require explicit finite population fractions for every environment")
+    weights = np.asarray(raw_weights, dtype=float)
+    represented_mass = float(weights.sum())
+    if represented_mass > 1 + 1e-8:
+        raise ValueError("Environment population fractions exceed unity")
+    # Preserve missing population mass. A partial acquisition must not acquire
+    # full ensemble intensity merely because failed/absent members are omitted.
 
     harmonic_rows = []
+    replacement_reports = []
     for position, conformer in enumerate(conformers, start=1):
         divisor = max(1, int(conformer.get("cluster_size") or 1))
         harmonic_modes = conformer.get("ir_modes") or []
@@ -328,10 +396,111 @@ def assemble_direct_local_dft(
                 harmonic_modes = parse_orca_ir(Path(conformer["frequency_output"]))
             except (OSError, ValueError):
                 harmonic_modes = []
+        local_rows = [row for row in rows if row["representative_position"] == position]
+        replacement_modes: set[int] = set()
+        replacement = {
+            "representative_position": position,
+            "status": "not_requested" if not local_rows else "failed_closed",
+            "matching_basis": "same_geometry_internal_coordinate_participation",
+            # These are conservative assembly eligibility thresholds, not an
+            # experimental accuracy or coupled-subspace validation claim.
+            "minimum_target_coordinate_participation": 0.95,
+            "maximum_unassigned_target_participation": 0.05,
+            "replaced_harmonic_modes": [],
+            "failures": [],
+        }
+        if local_rows:
+            try:
+                from .ir_modes import parse_orca_normal_modes
+                from .mode_character import BOHR_PER_ANGSTROM, mode_character_fingerprints
+
+                if any(row["validation_status"] != "validated" for row in local_rows):
+                    raise ValueError("incomplete_validated_local_modes")
+                if any(not math.isfinite(float(row["frequency_cm-1"]))
+                       or float(row["frequency_cm-1"]) <= 0
+                       or not math.isfinite(float(row["intensity_km_mol"]))
+                       or float(row["intensity_km_mol"]) < 0 for row in local_rows):
+                    raise ValueError("invalid_local_frequency_or_intensity")
+                output_value = conformer.get("frequency_output")
+                if not output_value:
+                    raise ValueError("missing_harmonic_hessian")
+                hessian = Path(output_value).with_suffix(".hess")
+                mode_set = parse_orca_normal_modes(hessian)
+                geometry = Path(str(conformer.get("optimized_xyz") or ""))
+                geometry_lines = geometry.read_text().splitlines()
+                atom_count = int(geometry_lines[0])
+                atoms = [line.split() for line in geometry_lines[2:2 + atom_count]]
+                coordinates = np.asarray([[float(value) for value in atom[1:4]] for atom in atoms])
+                if (tuple(atom[0] for atom in atoms) != mode_set.atom_labels
+                        or coordinates.shape != mode_set.coordinates_bohr.shape
+                        or not np.allclose(coordinates, mode_set.coordinates_bohr / BOHR_PER_ANGSTROM,
+                                           rtol=0.0, atol=1e-4)):
+                    raise ValueError("harmonic_hessian_geometry_mismatch")
+                targets = {}
+                for row in local_rows:
+                    heavy = int(row["bond"]["heavy_atom"])
+                    hydrogen = int(row["bond"]["hydrogen_atom"])
+                    if (min(heavy, hydrogen) < 0
+                            or max(heavy, hydrogen) >= len(mode_set.atom_labels)
+                            or mode_set.atom_labels[heavy] != "O"
+                            or mode_set.atom_labels[hydrogen] != "H"):
+                        raise ValueError("unsupported_local_coordinate")
+                    key = "stretch:" + "-".join(map(str, sorted((heavy, hydrogen))))
+                    if key in targets:
+                        raise ValueError("duplicate_local_coordinate")
+                    targets[key] = row
+                fingerprints = {
+                    int(item["mode"]): item for item in mode_character_fingerprints(mode_set)
+                }
+                table_modes = {}
+                for mode in harmonic_modes:
+                    mode_index = int(mode["mode"])
+                    if mode_index in table_modes:
+                        raise ValueError("duplicate_harmonic_mode_index")
+                    if (not 0 <= mode_index < len(mode_set.frequencies_cm_1)
+                            or not math.isclose(float(mode["freq"]), float(mode_set.frequencies_cm_1[mode_index]),
+                                                rel_tol=1e-4, abs_tol=1.0)):
+                        raise ValueError("harmonic_mode_table_hessian_mismatch")
+                    table_modes[mode_index] = mode
+                matches = {key: [] for key in targets}
+                for mode_index, mode in table_modes.items():
+                    if float(mode["freq"]) <= 0:
+                        continue
+                    components = fingerprints[mode_index]["components"]
+                    participation = {
+                        component["key"]: float(component["participation"])
+                        for component in components if component["key"] in targets
+                    }
+                    target_share = sum(participation.values())
+                    if target_share <= replacement["maximum_unassigned_target_participation"]:
+                        continue
+                    dominant = max(participation, key=participation.get)
+                    if participation[dominant] < replacement["minimum_target_coordinate_participation"]:
+                        raise ValueError("unsupported_mixed_or_coupled_target_mode")
+                    matches[dominant].append(mode_index)
+                if any(len(modes) != 1 for modes in matches.values()):
+                    raise ValueError("missing_or_ambiguous_target_mode_identity")
+                for key, modes in matches.items():
+                    targets[key]["replaced_harmonic_mode"] = modes[0]
+                    targets[key]["replacement_status"] = "verified_unmixed_coordinate"
+                    replacement_modes.add(modes[0])
+                replacement.update({
+                    "status": "accepted",
+                    "hessian": _geometry_provenance(hessian),
+                    "replaced_harmonic_modes": sorted(replacement_modes),
+                })
+            except (OSError, ValueError, KeyError, TypeError, IndexError, np.linalg.LinAlgError) as error:
+                replacement["failures"].append(str(error))
+                for row in local_rows:
+                    row["finite_difference_validation_status"] = row["validation_status"]
+                    row["replacement_status"] = "failed_closed"
+                    if row["validation_status"] == "validated":
+                        row["validation_status"] = "unverified_mode_replacement"
+        replacement_reports.append(replacement)
         for mode in harmonic_modes:
             raw_frequency = _finite(mode.get("freq"), -1.0)
             intensity = max(0.0, _finite(mode.get("intensity")))
-            if raw_frequency <= 0 or resolved.oh_region_min_cm_1 <= raw_frequency <= resolved.oh_region_max_cm_1:
+            if raw_frequency <= 0 or (replacement_modes and int(mode["mode"]) in replacement_modes):
                 continue
             frequency = raw_frequency * resolved.harmonic_scale_factor
             strength = (weights[position - 1] if len(weights) else 0.0) * intensity / divisor
@@ -347,8 +516,8 @@ def assemble_direct_local_dft(
                 "molecule_normalization_divisor": divisor,
                 "frequency_source": "orca_harmonic",
                 "intensity_source": "orca_harmonic",
-                "validation_status": "preserved_outside_replacement_region",
-                "region": "fingerprint_or_non_oh",
+                "validation_status": "preserved_unreplaced_harmonic_mode",
+                "region": "unreplaced_harmonic",
             })
 
     valid_rows = [item for item in rows if item["validation_status"] == "validated"]
@@ -371,14 +540,31 @@ def assemble_direct_local_dft(
         signal += strength * _gaussian(
             grid, _finite(row["frequency_cm-1"]), resolved.residual_fwhm_cm_1,
         )
+    oh_source = (
+        "orca_harmonic_unreplaced" if not valid_rows else
+        "orca_projected_local_mode_finite_difference_with_harmonic_fallback"
+        if any(item["status"] == "failed_closed" for item in replacement_reports) else
+        "orca_projected_local_mode_finite_difference"
+    )
     provenance = {
-        "oh_frequency_source": "orca_projected_local_mode_finite_difference",
-        "oh_intensity_source": "orca_projected_local_mode_finite_difference",
+        "oh_frequency_source": oh_source,
+        "oh_intensity_source": oh_source,
         "non_oh_source": "orca_harmonic",
-        "replacement_region_cm-1": [
-            resolved.oh_region_min_cm_1, resolved.oh_region_max_cm_1,
-        ],
-        "trajectory_weighting": "retained_trajectory_occupancy_normalized_over_valid_modes",
+        "replacement_basis": "verified_unmixed_internal_coordinate_identity",
+        "mode_replacement": {
+            "status": "accepted" if rows and all(
+                item["status"] in {"accepted", "not_requested"} for item in replacement_reports
+            ) else "failed_closed",
+            "representatives": replacement_reports,
+        },
+        "trajectory_weighting": "recorded_population_fractions_without_renormalization",
+        "population_accounting": {
+            "represented_fraction": represented_mass,
+            "unrepresented_fraction": max(0.0, 1.0 - represented_mass),
+            "complete_recorded_coverage": bool(conformers) and math.isclose(represented_mass, 1.0, abs_tol=1e-8),
+            "normalization_applied": False,
+            "equilibrium_population_validated": False,
+        },
         "cluster_normalization": "each_contribution_divided_by_methanol_molecule_count",
         "harmonic_scale_factor": resolved.harmonic_scale_factor,
         "scale_factor_scope": "same_method_level_factor_applied_to_orca_harmonic_and_projected_local_modes",
@@ -391,8 +577,8 @@ def assemble_direct_local_dft(
 def spectrum_band_metrics(grid: np.ndarray, signal: np.ndarray, low: float, high: float) -> dict:
     mask = (grid >= low) & (grid <= high)
     x, y = grid[mask], signal[mask]
-    area = float(np.trapezoid(y, x)) if len(x) else 0.0
-    center = float(np.trapezoid(x * y, x) / area) if area > 0 else None
+    area = float(_trapezoid(y, x)) if len(x) else 0.0
+    center = float(_trapezoid(x * y, x) / area) if area > 0 else None
     if not len(y) or float(y.max()) <= 0:
         return {"center_cm-1": center, "fwhm_cm-1": None, "integrated_intensity": area}
     above = x[y >= 0.5 * float(y.max())]
@@ -451,6 +637,9 @@ def write_direct_local_dft_artifacts(
     config: DirectLocalDFTConfig | None = None,
     nist_reference_csv: Path | None = None,
     baseline_spectrum_csv: Path | None = None,
+    reference_condition: dict | None = None,
+    baseline_condition: dict | None = None,
+    _replay: bool = False,
 ) -> dict:
     """Assemble spectra, metrics, and a fail-closed promotion decision."""
     resolved = config or DirectLocalDFTConfig()
@@ -465,10 +654,17 @@ def write_direct_local_dft_artifacts(
     )
     metadata_path = run_dir / "metadata.json"
     metadata = json.loads(metadata_path.read_text()) if metadata_path.is_file() else {}
+    condition_path = run_dir / "experimental-condition.json"
+    predicted_condition = json.loads(condition_path.read_text()) if condition_path.is_file() else {}
+    measurement = predicted_condition.get("measurement") or {}
+    if not isinstance(measurement, dict):
+        measurement = {"geometry": measurement}
+    geometry = measurement.get("geometry") or metadata.get("measurement") or "auto"
     profile = resolve_experimental_profile(
-        phase=str(metadata.get("phase", "liquid")), measurement="transmission",
-        instrument_resolution_cm_1=_finite(metadata.get("instrument_resolution_cm_1"), 4.0),
-        apodization=str(metadata.get("apodization", "happ-genzel")),
+        phase=str(predicted_condition.get("phase") or metadata.get("phase", "liquid")),
+        measurement=str(geometry),
+        instrument_resolution_cm_1=_finite(measurement.get("resolution_cm_1", metadata.get("instrument_resolution_cm_1")), 4.0),
+        apodization=str(measurement.get("apodization") or metadata.get("apodization", "happ-genzel")),
         residual_fwhm_cm_1=_finite(metadata.get("residual_fwhm_cm_1"), 6.0),
     )
     measured = apply_measurement_response(grid, intrinsic, profile=profile)
@@ -492,6 +688,19 @@ def write_direct_local_dft_artifacts(
         sum(len(item.get("local_stretch_bonds") or []) for item in conformers)
     )
     gates = {
+        "recorded_population_coverage_complete": {
+            "passed": provenance["population_accounting"]["complete_recorded_coverage"],
+            "represented_fraction": provenance["population_accounting"]["represented_fraction"],
+        },
+        "mode_replacement_verified": {
+            "passed": (provenance.get("mode_replacement") or {}).get("status") == "accepted",
+        },
+        "native_local_modes_source_bound": {"passed": False},
+        "experimental_conditions_compatible": {
+            "passed": False,
+            "prediction_vs_reference": condition_compatibility(predicted_condition, reference_condition or {}),
+            "baseline_vs_reference": condition_compatibility(baseline_condition or {}, reference_condition or {}),
+        },
         "all_expected_local_modes_step_validated": {
             "passed": len(valid) == expected_modes,
             "valid": len(valid), "expected": expected_modes,
@@ -507,6 +716,23 @@ def write_direct_local_dft_artifacts(
             "minimum": resolved.minimum_valid_environments_per_class,
         },
     }
+    source_gate = gates["native_local_modes_source_bound"]
+    for conformer in conformers:
+        try:
+            output = Path(conformer["frequency_output"])
+            local = Path(conformer.get("local_mode_output") or output.parent / "local-mode-finite-differences" / "local-modes.json")
+            _verify_direct_local_modes(local, json.loads(local.read_text()), Path(conformer["optimized_xyz"]),
+                                       conformer.get("local_stretch_bonds") or [])
+        except (OSError, KeyError, TypeError, ValueError, IndexError, RuntimeError) as error:
+            source_gate["failure"] = str(error)
+            break
+    else:
+        source_gate["passed"] = bool(conformers)
+    condition_gate = gates["experimental_conditions_compatible"]
+    condition_gate["passed"] = all(
+        condition_gate[key]["quantitative_comparison_allowed"]
+        for key in ("prediction_vs_reference", "baseline_vs_reference")
+    )
     metrics = {
         "direct_local_dft": {
             "oh_region": spectrum_band_metrics(
@@ -555,10 +781,14 @@ def write_direct_local_dft_artifacts(
             "baseline_oh_center_error_cm-1": baseline_error,
             "direct_fingerprint": direct_shape,
             "baseline_fingerprint": baseline_shape,
-            "comparison_basis": "absorbance_derived_from_condition_matched_percent_transmittance",
+            "comparison_basis": "relative_display_shape_only",
+            "absolute_intensity_validated": False,
+            "conditions": condition_gate,
         }
+        center_evaluated = condition_gate["passed"] and direct_error is not None and baseline_error is not None
         gates["nist_oh_center_improves"] = {
-            "passed": direct_error is not None and baseline_error is not None and direct_error < baseline_error,
+            "passed": center_evaluated and direct_error < baseline_error,
+            "status": "evaluated" if center_evaluated else "not_evaluated_incomparable_envelope",
         }
         gates["fingerprint_not_materially_degraded"] = {
             "passed": direct_shape["correlation"] is not None and baseline_shape is not None
@@ -598,7 +828,86 @@ def write_direct_local_dft_artifacts(
             "nist_regional_metrics": str(metrics_path),
         },
     }
+    if not _replay:
+        sources = {}
+        def bind(path):
+            path = Path(path).resolve()
+            if path.is_file():
+                sources[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in (metadata_path, condition_path, nist_reference_csv, baseline_spectrum_csv):
+            if path is not None:
+                bind(path)
+        for conformer in conformers:
+            for key in ("optimized_xyz", "frequency_output", "local_mode_output"):
+                if conformer.get(key):
+                    bind(conformer[key])
+            if conformer.get("frequency_output"):
+                output = Path(conformer["frequency_output"])
+                bind(output.with_suffix(".hess"))
+                local = Path(conformer.get("local_mode_output") or output.parent / "local-mode-finite-differences" / "local-modes.json")
+                bind(local)
+                if local.is_file():
+                    try:
+                        for receipt in _direct_mode_receipts(local.resolve(), json.loads(local.read_text())):
+                            bind(receipt)
+                            for path in json.loads(receipt.read_text()).get("artifact_hashes") or {}:
+                                bind(path)
+                    except (OSError, TypeError, ValueError, KeyError):
+                        # Retain the diagnostic report. Independent replay will
+                        # refuse any incomplete or invalid native source chain.
+                        pass
+        bundle = {"schema_version": 1, "conformers": conformers, "configuration": asdict(resolved),
+                  "reference_csv": str(Path(nist_reference_csv).resolve()) if nist_reference_csv else None,
+                  "baseline_csv": str(Path(baseline_spectrum_csv).resolve()) if baseline_spectrum_csv else None,
+                  "reference_condition": reference_condition, "baseline_condition": baseline_condition,
+                  "metadata": metadata, "prediction_condition": predicted_condition, "sources": sources}
+        encoded = json.dumps(bundle, sort_keys=True, allow_nan=False, default=str).encode()
+        digest = hashlib.sha256(encoded).hexdigest()
+        evidence_path = run_dir / f"direct-inputs-{digest}.json"
+        evidence_path.write_bytes(encoded)
+        report["evidence"] = {"path": str(evidence_path.resolve()), "sha256": digest}
     artifact = run_dir / "direct-local-dft-ensemble.json"
     artifact.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     report["artifact"] = str(artifact)
     return report
+
+
+def replay_direct_local_dft_report(report: dict) -> dict:
+    """Recompute acceptance from frozen sources without running chemistry."""
+    try:
+        descriptor = report["evidence"]
+        path = Path(descriptor["path"])
+        if hashlib.sha256(path.read_bytes()).hexdigest() != descriptor["sha256"]:
+            raise ValueError("Direct input bundle hash changed")
+        bundle = json.loads(path.read_text())
+        if bundle["schema_version"] != 1 or not bundle["sources"]:
+            raise ValueError("Missing source-bound direct evidence")
+        for source, digest in bundle["sources"].items():
+            if hashlib.sha256(Path(source).read_bytes()).hexdigest() != digest:
+                raise ValueError(f"Direct source hash changed: {source}")
+        for conformer in bundle["conformers"]:
+            output = Path(conformer["frequency_output"])
+            local = Path(conformer.get("local_mode_output") or output.parent / "local-mode-finite-differences" / "local-modes.json").resolve()
+            if str(local) not in bundle["sources"]:
+                raise ValueError("Unbound local-mode artifact")
+            hashes = _verify_direct_local_modes(
+                local, json.loads(local.read_text()), Path(conformer["optimized_xyz"]),
+                conformer.get("local_stretch_bonds") or [],
+            )
+            if any(bundle["sources"].get(p) != digest for p, digest in hashes.items()):
+                raise ValueError("Native FD sources missing from direct bundle")
+        with tempfile.TemporaryDirectory(prefix="storca-direct-replay-") as temporary:
+            folder = Path(temporary)
+            (folder / "metadata.json").write_text(json.dumps(bundle["metadata"]))
+            (folder / "experimental-condition.json").write_text(json.dumps(bundle["prediction_condition"]))
+            replay = write_direct_local_dft_artifacts(
+                folder, bundle["conformers"], config=DirectLocalDFTConfig(**bundle["configuration"]),
+                nist_reference_csv=Path(bundle["reference_csv"]) if bundle["reference_csv"] else None,
+                baseline_spectrum_csv=Path(bundle["baseline_csv"]) if bundle["baseline_csv"] else None,
+                reference_condition=bundle["reference_condition"], baseline_condition=bundle["baseline_condition"],
+                _replay=True)
+        return {"verification_status": "verified", "status": replay["status"],
+                "acceptance_gates": replay["acceptance_gates"], "claim_scope": "relative_display_shape_only"}
+    except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError) as error:
+        return {"verification_status": "failed_closed", "status": "failed_closed",
+                "acceptance_gates": {}, "failure": str(error)}

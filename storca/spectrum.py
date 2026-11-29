@@ -157,6 +157,7 @@ def build_ir_spectrum(
     fwhm: float = 15.0,
     scale_factor: float = 0.97,
     band_transform: Callable[[float, float], tuple[float, float]] | None = None,
+    population_weight_mode: str = "conditional_display",
 ) -> tuple[np.ndarray, np.ndarray, list[dict]]:
     """Build a relative, Gaussian-broadened IR spectrum.
 
@@ -167,8 +168,12 @@ def build_ir_spectrum(
     if (not all(math.isfinite(value) for value in (frequency_min, frequency_max, resolution, fwhm, scale_factor))
             or frequency_min >= frequency_max or resolution <= 0 or fwhm <= 0 or scale_factor <= 0):
         raise ValueError("Invalid spectrum range, resolution, or FWHM")
+    if population_weight_mode not in {"conditional_display", "absolute_recorded"}:
+        raise ValueError("Unsupported population weight mode")
+    records = list(conformers)
     valid: list[dict] = []
-    for conformer in conformers:
+    valid_positions = []
+    for position, conformer in enumerate(records):
         energy = conformer.get("energy")
         modes = conformer.get("ir_modes", [])
         if not isinstance(energy, (int, float)) or not math.isfinite(energy):
@@ -188,11 +193,30 @@ def build_ir_spectrum(
                 usable_modes.append({**mode, "freq": frequency, "intensity": intensity})
         if usable_modes:
             valid.append({**conformer, "ir_modes": usable_modes})
+            valid_positions.append(position)
     if not valid:
         raise RuntimeError("No conformers completed both energy and IR parsing successfully")
 
+    supplied = [record.get("population_weight") for record in records]
+    fractions_known = bool(supplied) and all(
+        not isinstance(w, bool) and isinstance(w, (int, float)) and math.isfinite(w) and 0 <= w <= 1
+        for w in supplied
+    ) and sum(supplied) <= 1 + 1e-8
+    represented = sum(supplied[i] for i in valid_positions) if fractions_known else None
+    accounting = {
+        "input_records": len(records), "successful_records": len(valid),
+        "represented_fraction": represented,
+        "excluded_known_fraction": sum(supplied) - represented if fractions_known else None,
+        "unrepresented_fraction": max(0.0, 1.0-represented) if fractions_known else None,
+        "spectral_population_basis": population_weight_mode,
+        "equilibrium_population_validated": False,
+    }
     explicit_weights = [conformer.get("population_weight") for conformer in valid]
-    if any(weight is not None for weight in explicit_weights):
+    if population_weight_mode == "absolute_recorded":
+        if not fractions_known:
+            raise ValueError("Absolute spectra require explicit finite population fractions for every input record")
+        weights = [float(supplied[i]) for i in valid_positions]
+    elif any(weight is not None for weight in explicit_weights):
         if not all(
             isinstance(weight, (int, float)) and math.isfinite(weight) and weight > 0
             for weight in explicit_weights
@@ -208,6 +232,7 @@ def build_ir_spectrum(
         )
     for conformer, weight in zip(valid, weights):
         conformer["weight"] = weight
+        conformer["population_accounting"] = dict(accounting)
 
     grid = np.arange(frequency_min, frequency_max + resolution * 0.5, resolution)
     spectrum = np.zeros_like(grid, dtype=float)
@@ -226,6 +251,24 @@ def build_ir_spectrum(
             gaussian = np.exp(-0.5 * ((grid - frequency) / band_sigma) ** 2) / (band_sigma * math.sqrt(2.0 * math.pi))
             spectrum += conformer["weight"] * mode["intensity"] * gaussian
     return grid, spectrum, valid
+
+
+def build_physical_ir_spectrum(conformers: Iterable[dict], *, concentration_mol_L=None,
+                               density_g_cm3=None, molar_mass_g_mol=None, **spectrum_options):
+    """Build Napierian alpha(cm^-1) without renormalizing missing populations.
+
+    Explicit fractions describe recorded coverage, not validated equilibrium
+    probabilities. This function neither fits experiment nor certifies sampling.
+    """
+    from .ir_quantities import strength_density_to_absorption_coefficient
+    if "population_weight_mode" in spectrum_options:
+        raise ValueError("Physical spectrum population semantics cannot be overridden")
+    grid, strength, valid = build_ir_spectrum(
+        conformers, population_weight_mode="absolute_recorded", **spectrum_options)
+    coefficient = strength_density_to_absorption_coefficient(
+        strength, concentration_mol_L=concentration_mol_L,
+        density_g_cm3=density_g_cm3, molar_mass_g_mol=molar_mass_g_mol)
+    return grid, coefficient, valid
 
 
 def conformers_temperature(conformers: list[dict]) -> float:
@@ -298,6 +341,7 @@ def _write_conformer_summary(path: Path, conformers: list[dict]) -> Path:
             "weight": conformer.get("weight"),
             "population_weight": conformer.get("population_weight"),
             "population_model": conformer.get("population_model"),
+            "population_accounting": conformer.get("population_accounting"),
             "geometry_role": conformer.get("geometry_role"),
             "geometry_cluster_id": conformer.get("geometry_cluster_id"),
             "independent_environment_id": conformer.get("independent_environment_id"),
@@ -373,7 +417,8 @@ def load_completed_ir_records(run_dir: Path, *, temperature: float = 298.15) -> 
     selection = json.loads(selection_path.read_text()) if selection_path.is_file() else {}
     selection_by_position = {item["selected_position"]: item for item in selection.get("conformers", [])}
     records: list[dict] = []
-    for index, job_dir in enumerate(conformer_dirs, start=1):
+    for job_dir in conformer_dirs:
+        index = int(job_dir.name.removeprefix("conf-"))
         opt_out = job_dir / "opt.out"
         freq_out = job_dir / "freq.out"
         source = selection_by_position.get(index, {})
@@ -451,6 +496,7 @@ def _write_ir_artifacts(
     weights_by_index = {item["index"]: item["weight"] for item in successful}
     for record in records:
         record["weight"] = weights_by_index.get(record["index"])
+        record["population_accounting"] = dict(successful[0]["population_accounting"])
     raw_display, column_name = format_spectrum(raw_intensity, style=spectrum_style, max_absorbance=max_absorbance)
     if spectrum_model == "raw":
         csv_path = write_spectrum_csv(run_dir / "spectrum.csv", raw_grid, raw_display, column_name)
@@ -998,8 +1044,10 @@ def finalize_ir_spectrum(
         "conformers": records,
     }
     cluster_dir = run_dir / "clusters"
-    if spectrum_model == "experimental" and (cluster_dir / "selected-conformers").is_dir():
+    cluster_records = []
+    if spectrum_model == "experimental" and any((cluster_dir / "conformers").glob("conf-*")):
         cluster_records = load_completed_ir_records(cluster_dir, temperature=temperature)
+    if any(record.get("ir_modes") for record in cluster_records):
         _write_conformer_summary(cluster_dir / "conformers.json", cluster_records)
         from .environment_convergence import convergence_schedule, evaluate_completed_environment_batches
         cluster_manifest_path = cluster_dir / "selected-conformers.json"
@@ -1031,6 +1079,8 @@ def finalize_ir_spectrum(
             environment_convergence=convergence_report,
             experimental_condition_details=experimental_condition_details,
         )
+        from .frequency_transfer import build_frequency_transfer_artifacts
+        result.update(build_frequency_transfer_artifacts(run_dir))
     return result
 
 
@@ -1433,10 +1483,15 @@ def resume_ir_spectrum(run_dir: Path, **settings) -> dict:
         )
         if local_mode_orca_invocations > 0:
             from .environment_local_modes import run_environment_local_mode_fallbacks
+            from .spectroscopy_runtime import gradient_runtime
+
             local_modes = run_environment_local_mode_fallbacks(
                 run_dir,
                 maximum_orca_invocations=local_mode_orca_invocations,
                 ncores=int(resolved.get("ncores", 1)),
+                campaign_runtime=gradient_runtime(
+                    run_dir, "local-mode-fallback", local_mode_orca_invocations, int(resolved.get("ncores", 1)),
+                ),
                 method_keywords=resolved.get("method_keywords"),
                 progress=resolved.get("progress"),
             )
