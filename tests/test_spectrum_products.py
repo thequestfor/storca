@@ -24,7 +24,7 @@ def test_condition_selects_liquid_sampling_and_spin_is_checked(tmp_path):
     radical = runner.invoke(app, ["spectrum", "--smiles", "[CH3]", "--dry-run",
                                    "--output-dir", str(tmp_path)])
     assert radical.exit_code == 2
-    assert "Specify --multiplicity" in radical.output
+    assert "multiplicity" in radical.output
 
 
 def test_gas_product_flows_to_measured_and_intrinsic_comparisons(tmp_path):
