@@ -417,7 +417,8 @@ def load_completed_ir_records(run_dir: Path, *, temperature: float = 298.15) -> 
     selection = json.loads(selection_path.read_text()) if selection_path.is_file() else {}
     selection_by_position = {item["selected_position"]: item for item in selection.get("conformers", [])}
     records: list[dict] = []
-    for index, job_dir in enumerate(conformer_dirs, start=1):
+    for job_dir in conformer_dirs:
+        index = int(job_dir.name.removeprefix("conf-"))
         opt_out = job_dir / "opt.out"
         freq_out = job_dir / "freq.out"
         source = selection_by_position.get(index, {})
@@ -1043,8 +1044,10 @@ def finalize_ir_spectrum(
         "conformers": records,
     }
     cluster_dir = run_dir / "clusters"
-    if spectrum_model == "experimental" and (cluster_dir / "selected-conformers").is_dir():
+    cluster_records = []
+    if spectrum_model == "experimental" and any((cluster_dir / "conformers").glob("conf-*")):
         cluster_records = load_completed_ir_records(cluster_dir, temperature=temperature)
+    if any(record.get("ir_modes") for record in cluster_records):
         _write_conformer_summary(cluster_dir / "conformers.json", cluster_records)
         from .environment_convergence import convergence_schedule, evaluate_completed_environment_batches
         cluster_manifest_path = cluster_dir / "selected-conformers.json"
@@ -1076,6 +1079,8 @@ def finalize_ir_spectrum(
             environment_convergence=convergence_report,
             experimental_condition_details=experimental_condition_details,
         )
+        from .frequency_transfer import build_frequency_transfer_artifacts
+        result.update(build_frequency_transfer_artifacts(run_dir))
     return result
 
 
@@ -1478,10 +1483,15 @@ def resume_ir_spectrum(run_dir: Path, **settings) -> dict:
         )
         if local_mode_orca_invocations > 0:
             from .environment_local_modes import run_environment_local_mode_fallbacks
+            from .spectroscopy_runtime import gradient_runtime
+
             local_modes = run_environment_local_mode_fallbacks(
                 run_dir,
                 maximum_orca_invocations=local_mode_orca_invocations,
                 ncores=int(resolved.get("ncores", 1)),
+                campaign_runtime=gradient_runtime(
+                    run_dir, "local-mode-fallback", local_mode_orca_invocations, int(resolved.get("ncores", 1)),
+                ),
                 method_keywords=resolved.get("method_keywords"),
                 progress=resolved.get("progress"),
             )

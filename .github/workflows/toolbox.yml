@@ -46,6 +46,8 @@ jobs:
           test -s ethanol/molecule.json
           "$storca" ir-check "$GITHUB_WORKSPACE/examples/ir-check/manifest.json" --output report.json
           test -s report.json
+          "$storca" ir-render "$GITHUB_WORKSPACE/examples/ir-physical/render.json" --output physical
+          test -s physical/comparison.csv
           "$storca" spectrum --help
       - name: Test the installed package
         env:

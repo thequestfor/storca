@@ -29,21 +29,34 @@ The report also shows examples from a small literature-backed reaction catalog. 
 ## Calculate or compare IR
 
 ```sh
-# Prepare a calculation plan without ORCA.
-storca spectrum --smiles 'CCO' --dry-run
+# Calculate an ordinary relative harmonic spectrum using ORCA.
+storca spectrum --smiles 'CCO'
 
-# Run a small harmonic calculation using ORCA.
-storca spectrum --smiles 'CCO' --conformer-engine rdkit --max-conformers 3
+# Preview the condition-aware route for neat liquid methanol.
+storca spectrum --smiles 'CO' --phase liquid --dry-run
+```
 
-# Compare the bundled synthetic traces without ORCA.
+With an explicit phase, STORCA selects its condition-aware workflow. For eligible neat liquids, it uses xTB to sample local environments and ORCA to resolve selected vibrational responses. It reports whether their widths are supported by the sampled environments and keeps the monomer result available. Solution and solid calculations report the scope of the molecular approximation. Each run writes a `spectrum-report.json` alongside the plots and CSVs, with settings, evidence paths and any comparison-ready trace. `storca spectrum-resume RUN_DIRECTORY` continues compatible work. `storca spectrum-finalize RUN_DIRECTORY` rebuilds outputs from completed conformers.
+
+For an isolated-gas model, provide concentration in mol/L to get an absolute absorption coefficient. Add path length in mm to get modeled gas-cell absorbance through the physical transmission renderer.
+
+```sh
+storca spectrum --smiles 'CO' --phase gas --pressure 0.01 \
+  --concentration 0.0004034 --path-length 10
+```
+
+This assumes the analyte is distributed among the selected isolated conformers. Harmonic line positions, the assumed linewidth and the modeled conformer distribution remain visible in the report.
+
+Two offline examples exercise rendering and comparison without ORCA.
+
+```sh
+storca ir-render examples/ir-physical/render.json --output gas-cell
 storca ir-check examples/ir-check/manifest.json --output comparison.json
 ```
 
-`spectrum` retains inputs, outputs and calculated traces in a run directory. Its default is a conformer-weighted harmonic spectrum with declared broadening. `storca spectrum-resume RUN_DIRECTORY` continues compatible retained work.
+Both examples use synthetic traces. For your own data, copy the [comparison manifest](examples/ir-check/manifest.json) and declare the observed CSV columns, quantity, conditions and wavenumber windows. If you have a STORCA prediction, omit the manifest's `predicted` object and pass `--prediction RUN_DIRECTORY/spectrum-report.json`. A physical render's `render.json` also works. Use `--relative-shape` when comparing a relative trace with measured absorbance or transmittance. That mode compares positions and shapes after independently normalizing each trace and cannot score absolute strength.
 
-`ir-check` reports the peak, centroid, FWHM, integrated signal and asymmetry of usable windows, along with conditional positional evidence and reasons for abstaining. The example has one consistent band, one shifted band and one masked band. It is a software demonstration using synthetic signals.
-
-For your own traces, copy the [example manifest](examples/ir-check/manifest.json) and point it at the two numerical CSVs. Declare their column names, quantity, SHA-256 hashes, conditions and named wavenumber windows. Generate hashes with `shasum -a 256 observed.csv predicted.csv` or `sha256sum observed.csv predicted.csv`. Where conditions or resolution are insufficient, the report records which comparison cannot be assessed. [Methods](METHODS.md) describes the units, supported quantities and report rules.
+`storca ir-evaluate-physical` compares absorption coefficients in physical units. [Methods](METHODS.md) describes its input and the optional transmission and ATR input contracts.
 
 ## Scope and development
 

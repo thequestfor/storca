@@ -76,13 +76,15 @@ def molecule(
 @app.command(name="ir-check")
 def ir_check(
     manifest: Annotated[Path, typer.Argument(help="IR comparison manifest JSON.")],
+    prediction: Annotated[Optional[Path], typer.Option(help="Use a spectrum-report.json or render.json for the predicted trace.")] = None,
+    relative_shape: Annotated[bool, typer.Option(help="Normalize absorbance or relative traces for shape comparison only.")] = False,
     output: Annotated[Path, typer.Option(help="Destination for the comparison JSON.")] = Path("ir-report.json"),
 ) -> None:
     """Compare declared peak regions of a candidate and measured IR trace."""
     from .ir_report import write_ir_report
 
     try:
-        report = write_ir_report(manifest, output)
+        report = write_ir_report(manifest, output, prediction_report=prediction, relative_shape=relative_shape)
     except (OSError, ValueError) as error:
         raise typer.BadParameter(str(error)) from error
     typer.echo(f"Conditions: {report['conditions']['status']}")
@@ -92,11 +94,63 @@ def ir_check(
     typer.echo(f"IR comparison: {output}")
 
 
+@app.command(name="ir-render")
+def ir_render(
+    manifest: Annotated[Path, typer.Argument(help="Physical spectrum and measurement settings JSON.")],
+    output: Annotated[Path, typer.Option(help="Directory for the rendered trace and evidence.")] = Path("ir-render"),
+) -> None:
+    """Render a retained physical IR trace as transmission or ATR."""
+    from .ir_render import write_ir_render
+
+    try:
+        report = write_ir_render(manifest, output)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"Physical IR rendering: {report['status']}")
+    typer.echo(f"Render report: {output / 'render.json'}")
+
+
+@app.command(name="ir-evaluate-physical")
+def ir_evaluate_physical(
+    manifest: Annotated[Path, typer.Argument(help="Absolute absorption comparison manifest JSON.")],
+    prediction: Annotated[Optional[Path], typer.Option(help="Use the intrinsic coefficient from spectrum-report.json.")] = None,
+    output: Annotated[Path, typer.Option(help="Destination for the absolute coefficient comparison.")] = Path("physical-ir-report.json"),
+) -> None:
+    """Compare absolute sample absorption coefficients without fitting."""
+    from .ir_evaluation import write_evaluation
+
+    try:
+        report = write_evaluation(manifest, output, prediction_report=prediction)
+    except (KeyError, TypeError, OSError, ValueError, RuntimeError) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"Physical IR comparison: {report['status']}")
+    typer.echo(f"Report: {output}")
+
+
+def _report_spectrum_products(run_dir: Path, result: dict) -> None:
+    from .ir_product import write_spectrum_products
+
+    report = write_spectrum_products(run_dir, result)
+    typer.echo(f"Spectrum scope: {report['scope'].replace('_', ' ')}")
+    typer.echo(f"Spectrum report: {run_dir / 'spectrum-report.json'}")
+    physical = report["physical"]
+    if "intrinsic_trace" in physical:
+        typer.echo(f"Absorption coefficient: {run_dir / physical['intrinsic_trace']['spectrum']['path']}")
+    if report["scope"] == "condition_modeled_local_environments":
+        evidence = report["evidence"]
+        if evidence["environment_convergence"]:
+            typer.echo(f"Environment convergence: {evidence['environment_convergence']}")
+    if "measured_trace" in physical:
+        typer.echo(f"Modeled absorbance: {run_dir / physical['measured_trace']['spectrum']['path']}")
+
+
 @app.command(name="direct-local-dft", hidden=True)
 def direct_local_dft(
     run_dir: Annotated[Path, typer.Option(help="Existing six-representative spectrum run.")],
     nist_reference: Annotated[Optional[Path], typer.Option(help="Condition-compatible NIST/reference spectrum CSV.")] = None,
     baseline_spectrum: Annotated[Optional[Path], typer.Option(help="Existing isolated-cluster baseline CSV.")] = None,
+    reference_condition: Annotated[Optional[Path], typer.Option(help="Reference intrinsic condition JSON.")] = None,
+    baseline_condition: Annotated[Optional[Path], typer.Option(help="Baseline intrinsic condition JSON.")] = None,
     maximum_invocations: Annotated[int, typer.Option(min=1, help="Hard cap for additional ORCA gradient processes.")] = 24,
     cores: Annotated[int, typer.Option(min=1, help="Cores per ORCA gradient invocation.")] = 8,
     execute: Annotated[bool, typer.Option(help="Execute approved ORCA jobs; otherwise write only the fail-closed plan.")] = False,
@@ -110,10 +164,15 @@ def direct_local_dft(
     if not conformers_path.is_file():
         raise typer.BadParameter(f"Environment conformers not found: {conformers_path}")
     if execute:
+        from .spectroscopy_runtime import gradient_runtime
+
         result = run_six_representative_direct_local_dft(
             run_dir, maximum_additional_orca_invocations=maximum_invocations,
             ncores=cores, nist_reference_csv=nist_reference,
             baseline_spectrum_csv=baseline_spectrum,
+            reference_condition=json.loads(reference_condition.read_text()) if reference_condition else None,
+            baseline_condition=json.loads(baseline_condition.read_text()) if baseline_condition else None,
+            campaign_runtime=gradient_runtime(run_dir, "direct-local-dft", maximum_invocations, cores),
         )
     else:
         result = plan_six_representative_direct_local_dft(
@@ -299,45 +358,55 @@ def enrich(
 @app.command()
 def spectrum(
     smiles: Annotated[str, typer.Option(help="SMILES input.")],
-    output_dir: Annotated[Path, typer.Option(help="Parent directory for spectrum runs.")] = Path("runs"),
-    name: Annotated[Optional[str], typer.Option(help="Name used for the run directory.")] = None,
-    charge: Annotated[int, typer.Option(help="Molecular charge.")] = 0,
-    multiplicity: Annotated[int, typer.Option(help="Spin multiplicity.")] = 1,
-    cores: Annotated[int, typer.Option(min=1, help="ORCA CPU cores.")] = 1,
-    temperature: Annotated[float, typer.Option(min=1.0, help="Boltzmann temperature in K.")] = 298.15,
-    pressure: Annotated[Optional[float], typer.Option(min=0.000001, help="Sample pressure in bar when known.")] = None,
-    conformer_engine: Annotated[str, typer.Option(help="Conformer engine: goat (recommended) or rdkit.")] = "goat",
-    initial_conformers: Annotated[int, typer.Option(min=1, help="RDKit conformers to generate in fallback mode.")] = 20,
-    max_conformers: Annotated[int, typer.Option(min=1, help="Maximum conformers sent to ORCA frequencies.")] = 10,
-    goat_population: Annotated[float, typer.Option(min=0.01, max=1.0, help="Cumulative GOAT population to retain.")] = 0.95,
-    scale_factor: Annotated[Optional[float], typer.Option(min=0.1, max=1.2, help="Harmonic scale-factor override; otherwise use --method-profile.")] = None,
-    method_profile: Annotated[str, typer.Option(help="Named harmonic method/scale-factor profile.")] = "b3lyp-def2-svp",
-    fwhm: Annotated[float, typer.Option(min=1.0, help="Gaussian band width (FWHM) in cm^-1.")] = 15.0,
-    spectrum_model: Annotated[str, typer.Option(help="Spectrum model: raw, practical, or experimental FTIR.")] = "raw",
-    spectrum_style: Annotated[str, typer.Option(help="Display: transmittance, absorbance, or relative.")] = "transmittance",
-    max_absorbance: Annotated[float, typer.Option(min=0.01, help="Deepest plotted absorbance for transmittance display.")] = 1.0,
-    phase: Annotated[str, typer.Option(help="Sample phase for experimental model: gas, solution, liquid, or solid.")] = "liquid",
-    measurement: Annotated[str, typer.Option(help="Measurement for experimental model: auto, ATR, transmission, or gas-cell.")] = "auto",
-    solvent: Annotated[Optional[str], typer.Option(help="Solvent identity, or 'neat' for a pure liquid.")] = None,
-    composition: Annotated[Optional[str], typer.Option(help="JSON mapping of component identities to nonnegative fractions.")] = None,
-    concentration: Annotated[Optional[float], typer.Option(min=0.000001, help="Analyte concentration in mol/L when known.")] = None,
-    path_length: Annotated[Optional[float], typer.Option(min=0.000001, help="Transmission or gas-cell path length in mm.")] = None,
-    atr_crystal: Annotated[Optional[str], typer.Option(help="ATR crystal material when known.")] = None,
-    atr_incidence_angle: Annotated[Optional[float], typer.Option(min=0.1, max=89.9, help="ATR incidence angle in degrees.")] = None,
-    sample_refractive_index: Annotated[Optional[float], typer.Option(min=0.000001, help="Sample refractive index for ATR rendering when known.")] = None,
-    instrument_resolution: Annotated[float, typer.Option(min=0.1, help="Nominal FTIR resolution in cm^-1.")] = 4.0,
-    apodization: Annotated[str, typer.Option(help="Instrument line shape: gaussian, triangular, or happ-genzel.")] = "happ-genzel",
-    residual_fwhm: Annotated[Optional[float], typer.Option(min=0.1, help="Residual physical linewidth; defaults by phase.")] = None,
-    fidelity: Annotated[str, typer.Option(help="Experimental fidelity: fast, auto, or balanced.")] = "auto",
-    max_clusters: Annotated[int, typer.Option(min=1, help="Maximum sampled environments sent to ORCA.")] = 7,
-    cluster_energy_window: Annotated[float, typer.Option(min=0.1, help="Deprecated legacy force-field screening setting; retained for CLI compatibility.")] = 5.0,
-    max_orca_jobs: Annotated[int, typer.Option(min=1, help="Hard cap across monomer and cluster frequency jobs.")] = 12,
-    local_mode_orca_invocations: Annotated[int, typer.Option(min=0, help="Additional explicit hard cap for ORCA local-mode gradient process invocations; zero disables fallback execution.")] = 0,
-    dry_run: Annotated[bool, typer.Option(help="Write and print the adaptive calculation plan without running ORCA.")] = False,
+    output_dir: Annotated[Path, typer.Option(rich_help_panel="Compute and outputs", help="Parent directory for spectrum runs.")] = Path("runs"),
+    name: Annotated[Optional[str], typer.Option(rich_help_panel="Compute and outputs", help="Name used for the run directory.")] = None,
+    charge: Annotated[Optional[int], typer.Option(rich_help_panel="Advanced model settings", help="Charge of the SMILES, inferred if omitted.")] = None,
+    multiplicity: Annotated[Optional[int], typer.Option(rich_help_panel="Advanced model settings", min=1, help="Spin multiplicity for open-shell species.")] = None,
+    cores: Annotated[int, typer.Option(rich_help_panel="Compute and outputs", min=1, help="ORCA CPU cores.")] = 1,
+    temperature: Annotated[float, typer.Option(rich_help_panel="Sample and measurement", min=1.0, help="Boltzmann temperature in K.")] = 298.15,
+    pressure: Annotated[Optional[float], typer.Option(rich_help_panel="Sample and measurement", min=0.000001, help="Sample pressure in bar when known.")] = None,
+    conformer_engine: Annotated[str, typer.Option(rich_help_panel="Advanced model settings", help="Conformer engine: goat (recommended) or rdkit.")] = "goat",
+    initial_conformers: Annotated[int, typer.Option(rich_help_panel="Compute and outputs", min=1, help="RDKit conformers to generate in fallback mode.")] = 20,
+    max_conformers: Annotated[int, typer.Option(rich_help_panel="Compute and outputs", min=1, help="Maximum conformers sent to ORCA frequencies.")] = 10,
+    goat_population: Annotated[float, typer.Option(rich_help_panel="Advanced model settings", min=0.01, max=1.0, help="Cumulative GOAT population to retain.")] = 0.95,
+    scale_factor: Annotated[Optional[float], typer.Option(rich_help_panel="Advanced model settings", min=0.1, max=1.2, help="Harmonic scale-factor override; otherwise use --method-profile.")] = None,
+    method_profile: Annotated[str, typer.Option(rich_help_panel="Advanced model settings", help="Named harmonic method/scale-factor profile.")] = "b3lyp-def2-svp",
+    fwhm: Annotated[float, typer.Option(rich_help_panel="Advanced model settings", min=1.0, help="Gaussian band width (FWHM) in cm^-1.")] = 15.0,
+    spectrum_model: Annotated[Optional[str], typer.Option(rich_help_panel="Advanced model settings", help="Expert override: raw, practical, or experimental.")] = None,
+    spectrum_style: Annotated[str, typer.Option(rich_help_panel="Advanced model settings", help="Relative intensity or legacy normalized absorbance/transmittance display.")] = "relative",
+    max_absorbance: Annotated[float, typer.Option(rich_help_panel="Advanced model settings", min=0.01, help="Deepest plotted absorbance for transmittance display.")] = 1.0,
+    phase: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="Set sample phase to request condition modeling: gas, solution, liquid, or solid.")] = None,
+    measurement: Annotated[str, typer.Option(rich_help_panel="Sample and measurement", help="Measurement for experimental model: auto, ATR, transmission, or gas-cell.")] = "auto",
+    solvent: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="Solvent identity, or 'neat' for a pure liquid.")] = None,
+    composition: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="JSON mapping of component identities to nonnegative fractions.")] = None,
+    concentration: Annotated[Optional[float], typer.Option(rich_help_panel="Sample and measurement", min=0.000001, help="Analyte concentration in mol/L when known.")] = None,
+    path_length: Annotated[Optional[float], typer.Option(rich_help_panel="Sample and measurement", min=0.000001, help="Transmission or gas-cell path length in mm.")] = None,
+    atr_crystal: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="ATR crystal material when known.")] = None,
+    atr_incidence_angle: Annotated[Optional[float], typer.Option(rich_help_panel="Sample and measurement", min=0.1, max=89.9, help="ATR incidence angle in degrees.")] = None,
+    sample_refractive_index: Annotated[Optional[float], typer.Option(rich_help_panel="Sample and measurement", min=0.000001, help="Sample refractive index for ATR rendering when known.")] = None,
+    instrument_resolution: Annotated[float, typer.Option(rich_help_panel="Sample and measurement", min=0.1, help="Nominal FTIR resolution in cm^-1.")] = 4.0,
+    apodization: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="Instrument line shape: gaussian, triangular, or happ-genzel.")] = None,
+    residual_fwhm: Annotated[Optional[float], typer.Option(rich_help_panel="Advanced model settings", min=0.1, help="Residual physical linewidth; defaults by phase.")] = None,
+    fidelity: Annotated[str, typer.Option(rich_help_panel="Compute and outputs", help="Experimental fidelity: fast, auto, or balanced.")] = "auto",
+    max_clusters: Annotated[int, typer.Option(rich_help_panel="Compute and outputs", min=1, help="Maximum sampled environments sent to ORCA.")] = 7,
+    cluster_energy_window: Annotated[float, typer.Option(rich_help_panel="Advanced model settings", min=0.1, help="Deprecated legacy force-field screening setting; retained for CLI compatibility.")] = 5.0,
+    max_orca_jobs: Annotated[int, typer.Option(rich_help_panel="Compute and outputs", min=1, help="Hard cap across monomer and cluster frequency jobs.")] = 12,
+    local_mode_orca_invocations: Annotated[int, typer.Option(rich_help_panel="Compute and outputs", min=0, help="Additional explicit hard cap for ORCA local-mode gradient process invocations; zero disables fallback execution.")] = 0,
+    dry_run: Annotated[bool, typer.Option(rich_help_panel="Compute and outputs", help="Write and print the adaptive calculation plan without running ORCA.")] = False,
 ) -> None:
-    """Predict a conformer-weighted IR spectrum from a SMILES string."""
-    if multiplicity < 1:
-        raise typer.BadParameter("Multiplicity must be at least 1.")
+    """Compute harmonic IR from a SMILES, with optional sample conditions."""
+    wants_conditions = phase is not None or any(value is not None for value in (
+        pressure, solvent, composition, concentration, path_length, atr_crystal,
+        atr_incidence_angle, sample_refractive_index,
+    )) or measurement != "auto"
+    if phase is None and wants_conditions and spectrum_model != "experimental":
+        raise typer.BadParameter("Declare --phase when supplying sample or measurement settings.")
+    spectrum_model = (spectrum_model or ("experimental" if wants_conditions else "raw")).lower()
+    phase = (phase or ("liquid" if spectrum_model == "experimental" else "gas")).lower()
+    apodization = (apodization or ("gaussian" if phase == "gas" and concentration is not None
+                                   else "happ-genzel")).lower()
+    if phase not in {"gas", "solution", "liquid", "solid"}:
+        raise typer.BadParameter("Phase must be gas, solution, liquid, or solid.")
     try:
         from src.molecule_tools import sanitize_smiles, smiles_to_conformers, smiles_to_xyz
         from .methods import harmonic_method_profile, resolve_scale_factor
@@ -350,13 +419,28 @@ def spectrum(
         profile = harmonic_method_profile(method_profile)
         resolved_scale_factor, scale_factor_source = resolve_scale_factor(method_profile, scale_factor)
         canonical_smiles = sanitize_smiles(smiles)
+        from rdkit import Chem
+        molecule = Chem.MolFromSmiles(canonical_smiles)
+        if len(Chem.GetMolFrags(molecule)) != 1:
+            raise typer.BadParameter("Spectrum requires one connected species. Run molecule to describe mixtures.")
+        graph_charge = Chem.GetFormalCharge(molecule)
+        if charge is not None and charge != graph_charge:
+            raise typer.BadParameter("Charge disagrees with the SMILES. Specify the intended ion in the SMILES.")
+        charge = graph_charge
+        electrons = sum(atom.GetAtomicNum() for atom in Chem.AddHs(molecule).GetAtoms()) - charge
+        radical = any(atom.GetNumRadicalElectrons() for atom in molecule.GetAtoms())
+        if multiplicity is None and (radical or electrons % 2):
+            raise typer.BadParameter("Specify --multiplicity for an open-shell species.")
+        multiplicity = 1 if multiplicity is None else multiplicity
+        if (electrons - (multiplicity - 1)) % 2 or not 1 <= multiplicity <= electrons + 1:
+            raise typer.BadParameter("Multiplicity is incompatible with the molecular electron count.")
         try:
             composition_map = json.loads(composition) if composition else {}
         except json.JSONDecodeError as error:
             raise typer.BadParameter("--composition must be a JSON object") from error
         if not isinstance(composition_map, dict):
             raise typer.BadParameter("--composition must be a JSON object")
-        if not composition_map and phase.lower() == "liquid":
+        if not composition_map and phase in {"gas", "liquid"}:
             composition_map = {canonical_smiles: 1.0}
         resolved_solvent = solvent or ("neat" if phase.lower() == "liquid" else None)
         experimental_condition_details = {
@@ -372,7 +456,6 @@ def spectrum(
         engine = conformer_engine.lower()
         if engine not in {"goat", "rdkit"}:
             raise typer.BadParameter("Conformer engine must be 'goat' or 'rdkit'.")
-        spectrum_model = spectrum_model.lower()
         if spectrum_model not in {"raw", "practical", "experimental"}:
             raise typer.BadParameter("spectrum_model must be 'raw', 'practical', or 'experimental'.")
         if spectrum_model == "experimental":
@@ -407,7 +490,8 @@ def spectrum(
         )
         requested_clusters = (
             spectrum_model == "experimental" and fidelity in {"auto", "balanced"}
-            and cluster_plan["eligible"]
+            and phase == "liquid" and resolved_solvent == "neat"
+            and set(composition_map) == {canonical_smiles} and cluster_plan["eligible"]
         )
         orca_allocation = allocate_orca_budget(
             fidelity=fidelity, max_conformers=max_conformers,
@@ -419,6 +503,9 @@ def spectrum(
         plan = {
             "schema_version": 1,
             "smiles": canonical_smiles,
+            "charge": charge,
+            "multiplicity": multiplicity,
+            "phase": phase if spectrum_model == "experimental" else "unspecified",
             "spectrum_model": spectrum_model,
             "fidelity": fidelity,
             "experimental_condition_details": experimental_condition_details,
@@ -669,11 +756,14 @@ def spectrum(
                 )
                 if local_mode_orca_invocations > 0:
                     from .environment_local_modes import run_environment_local_mode_fallbacks
+                    from .spectroscopy_runtime import gradient_runtime
+
                     local_modes = run_environment_local_mode_fallbacks(
                         run_dir,
                         maximum_orca_invocations=local_mode_orca_invocations,
                         ncores=cores, method_keywords=profile["orca_keywords"],
                         progress=typer.echo,
+                        campaign_runtime=gradient_runtime(run_dir, "local-mode-fallback", local_mode_orca_invocations, cores),
                     )
                     result["environment_local_modes"] = local_modes.get("artifact")
                     write_metadata(
@@ -702,6 +792,10 @@ def spectrum(
                 write_metadata(run_dir, cluster_calculation_status="failed_fallback_to_monomer",
                                cluster_calculation_error=str(error), status="completed")
                 typer.echo(f"Dimer calculations incomplete; retaining monomer spectrum ({error})", err=True)
+        _report_spectrum_products(run_dir, result)
+    except (ValueError, OSError) as error:
+        typer.echo(f"Run directory retained for diagnosis: {run_dir}", err=True)
+        raise typer.BadParameter(str(error)) from error
     except Exception:
         typer.echo(f"Run directory retained for diagnosis: {run_dir}", err=True)
         raise
@@ -758,6 +852,10 @@ def spectrum_extend_environments(
             "bootstrap_precision_pass"
         ),
     )
+    if (run_dir / "spectrum.csv").is_file() and (run_dir / "spectrum.png").is_file():
+        _report_spectrum_products(run_dir, {
+            "spectrum_csv": run_dir / "spectrum.csv", "spectrum_png": run_dir / "spectrum.png",
+        })
     typer.echo(f"xTB extension status: {result['status']}")
     typer.echo(f"Candidates evaluated: {result['final_candidates']}")
     typer.echo(f"Artifact: {result['artifact']}")
@@ -821,6 +919,7 @@ def spectrum_resume(
         local_mode_orca_invocations=local_mode_orca_invocations,
         progress=typer.echo,
     )
+    _report_spectrum_products(run_dir, result)
     typer.echo(f"Spectrum CSV: {result['spectrum_csv']}")
     typer.echo(f"Spectrum PNG: {result['spectrum_png']}")
 
@@ -944,6 +1043,7 @@ def spectrum_finalize(
         )
     except Exception as error:
         raise typer.BadParameter(f"Could not finalize spectrum: {error}") from error
+    _report_spectrum_products(run_dir, result)
     typer.echo(f"Spectrum CSV: {result['spectrum_csv']}")
     typer.echo(f"Spectrum PNG: {result['spectrum_png']}")
 

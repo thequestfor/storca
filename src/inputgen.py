@@ -325,16 +325,21 @@ def create_orca_gradient_input(
     xyz_file: Path, *, charge: int, multiplicity: int, label: str = "gradient",
     ncores: int = 1, method_keywords: list[str] | None = None,
     point_charge_file: Path | None = None,
+    maxcore_mb_per_rank: int | None = None,
 ) -> Path:
     """Create an unrestrained analytic-gradient job for a retained geometry."""
-    blocks = None
+    blocks = []
+    if maxcore_mb_per_rank is not None:
+        if type(maxcore_mb_per_rank) is not int or maxcore_mb_per_rank < 1:
+            raise ValueError("Gradient maxcore must be a positive integer")
+        blocks.append(f"%maxcore {maxcore_mb_per_rank}")
     if point_charge_file is not None:
         point_charge_file = Path(point_charge_file)
         if not point_charge_file.is_file():
             raise FileNotFoundError(f"Point-charge file not found: {point_charge_file}")
         if point_charge_file.parent.resolve() != Path(xyz_file).parent.resolve():
             raise ValueError("Gradient geometry and point-charge file must share one directory")
-        blocks = [f'%pointcharges "{point_charge_file.name}"']
+        blocks.append(f'%pointcharges "{point_charge_file.name}"')
     return _write_orca_xyzfile_job(
         xyz_file, label=label, charge=charge, multiplicity=multiplicity, ncores=ncores,
         keyword_line=_orca_method_line(method_keywords, "TightSCF", "EnGrad"),

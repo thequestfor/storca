@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import io
 import json
@@ -193,7 +193,21 @@ def _compare(observed, predicted, allowed, reason, tolerance, resolution, absolu
     return {**report, "status": "unassessable", "reason": "inconclusive_position_residuals"}
 
 
-def evaluate_ir_report(manifest_path: Path) -> dict:
+def _for_shape_comparison(trace: Trace) -> Trace:
+    if trace.source["analysis_quantity"] not in {"absorbance", "relative_intensity"}:
+        raise ValueError("Relative shape comparison requires absorbance, transmittance, or relative intensity")
+    finite = trace.y[np.isfinite(trace.y)]
+    peak = float(np.max(finite)) if finite.size else 0.0
+    if peak <= 0:
+        raise ValueError("Relative shape comparison requires a positive signal in both traces")
+    source = {**trace.source, "analysis_quantity": "relative_intensity", "intensity_basis": "as_reported",
+              "conversion": trace.source["conversion"] + "; divide by own positive trace maximum"}
+    return replace(trace, source=source, y=trace.y / peak)
+
+
+def evaluate_ir_report(
+    manifest_path: Path, *, prediction_report: Path | None = None, relative_shape: bool = False,
+) -> dict:
     """Read a versioned manifest and compare explicitly bounded IR envelopes."""
     manifest_path = Path(manifest_path)
     raw = manifest_path.read_bytes()
@@ -207,7 +221,23 @@ def evaluate_ir_report(manifest_path: Path) -> dict:
     tolerance = manifest.get("prominent_band_tolerance_cm-1")
     if tolerance is not None:
         tolerance = _positive(tolerance, "prominent_band_tolerance_cm-1")
-    observed, predicted = (_trace(manifest.get(label), manifest_path.parent, label) for label in ("observed", "predicted"))
+    observed = _trace(manifest.get("observed"), manifest_path.parent, "observed")
+    prediction_hash = None
+    if prediction_report is None:
+        predicted = _trace(manifest.get("predicted"), manifest_path.parent, "predicted")
+    else:
+        if manifest.get("predicted") is not None:
+            raise ValueError("Choose either the manifest's predicted trace or --prediction")
+        prediction_report = Path(prediction_report)
+        product_bytes = prediction_report.read_bytes()
+        product = json.loads(product_bytes)
+        if not isinstance(product, dict) or not product.get("comparison_trace"):
+            reason = (product.get("comparison_unavailable_reason") if isinstance(product, dict) else None)
+            raise ValueError(f"The prediction report has no comparison-ready trace: {reason or 'see its scope and physical status'}")
+        predicted = _trace(product["comparison_trace"], prediction_report.parent, "predicted")
+        prediction_hash = hashlib.sha256(product_bytes).hexdigest()
+    if relative_shape:
+        observed, predicted = _for_shape_comparison(observed), _for_shape_comparison(predicted)
     same_quantity = observed.source["analysis_quantity"] == predicted.source["analysis_quantity"]
     both_intrinsic = all(t.source["analysis_quantity"] == ALPHA for t in (observed, predicted))
     compare_conditions = intrinsic_condition_compatibility if both_intrinsic else condition_compatibility
@@ -236,21 +266,28 @@ def evaluate_ir_report(manifest_path: Path) -> dict:
     if sha256_file(manifest_path) != manifest_hash or any(
             sha256_file(t.path) != t.source["sha256"] for t in (observed, predicted)):
         raise ValueError("A source changed during the IR comparison")
+    if prediction_report is not None and sha256_file(prediction_report) != prediction_hash:
+        raise ValueError("The prediction report changed during the IR comparison")
     return {"schema_version": 1, "kind": "storca_ir_envelope_report", "manifest_sha256": manifest_hash,
+            "prediction_report_sha256": prediction_hash, "relative_shape_normalization": relative_shape,
             "observed": {"spectrum": observed.source, "condition": observed.condition},
             "predicted": {"spectrum": predicted.source, "condition": predicted.condition},
             "conditions": conditions, "identical_source_bytes": not independent,
             "masked_regions_cm-1": masks, "prominent_band_tolerance_cm-1": tolerance,
             "envelopes": envelopes, "fitting_performed": False, "identity_established": False,
-            "limits": ["Metrics use the supplied zero baseline and bounded region. No baseline or scale is fitted.",
+            "limits": ["Metrics use the supplied zero baseline and bounds. Optional shape normalization divides each trace by its own maximum.",
                        "Asymmetry is (right half-width minus left half-width) divided by FWHM.",
                        "Supports or conflicts describes a local positional comparison at a declared tolerance.",
                        "Comparison does not validate the producing model, establish identity, or attribute a discrepancy."]}
 
 
-def write_ir_report(manifest_path: Path, output: Path) -> dict:
+def write_ir_report(
+    manifest_path: Path, output: Path, *, prediction_report: Path | None = None, relative_shape: bool = False,
+) -> dict:
     """Write immutable deterministic JSON. Reusing identical output is harmless."""
-    report = evaluate_ir_report(manifest_path)
+    report = evaluate_ir_report(
+        manifest_path, prediction_report=prediction_report, relative_shape=relative_shape,
+    )
     content = json.dumps(report, allow_nan=False, indent=2, sort_keys=True) + "\n"
     output = Path(output)
     try:

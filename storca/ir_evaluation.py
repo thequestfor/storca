@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 from pathlib import Path
 
@@ -91,14 +92,30 @@ def compare_line_measure(frequencies, intensities_km_mol, reference_x, reference
     return result
 
 
-def evaluate_manifest(manifest_path: Path) -> dict:
+def evaluate_manifest(manifest_path: Path, *, prediction_report: Path | None = None) -> dict:
     manifest_path = Path(manifest_path).resolve()
-    manifest = json.loads(manifest_path.read_text())
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes)
     if manifest.get("schema_version") != 1:
         raise ValueError("Unsupported physical IR evaluation schema")
     root = manifest_path.parent
-    prediction, reference = manifest["prediction"], manifest["reference"]
-    px, py, ps = _read(prediction["spectrum"], root)
+    reference = manifest["reference"]
+    prediction_root = root
+    prediction_hash = None
+    if prediction_report is None:
+        prediction = manifest["prediction"]
+    else:
+        if manifest.get("prediction") is not None:
+            raise ValueError("Choose either the manifest's prediction or --prediction")
+        prediction_report = Path(prediction_report).resolve()
+        source = prediction_report.read_bytes()
+        product = json.loads(source)
+        prediction = product.get("physical", {}).get("intrinsic_trace")
+        if not prediction:
+            raise ValueError("The spectrum report contains no absolute absorption coefficient")
+        prediction_hash = hashlib.sha256(source).hexdigest()
+        prediction_root = prediction_report.parent
+    px, py, ps = _read(prediction["spectrum"], prediction_root)
     rx, ry, rs = _read(reference["spectrum"], root)
     # Contracts describe the converted coefficient, not a fabricated path or
     # the pre-conversion k/strength-density quantity.
@@ -135,22 +152,28 @@ def evaluate_manifest(manifest_path: Path) -> dict:
     for source in (ps, rs):
         if sha256_file(Path(source["path"])) != source["sha256"]:
             raise ValueError("Source changed during physical comparison")
+    if prediction_report is not None and sha256_file(prediction_report) != prediction_hash:
+        raise ValueError("Prediction report changed during evaluation")
+    manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
+    if sha256_file(manifest_path) != manifest_hash:
+        raise ValueError("Evaluation manifest changed during comparison")
     eligible = compatibility["quantitative_comparison_allowed"] and coverage == 1 and not identical_source
     return {"schema_version": 1, "kind": "physical_ir_trace_comparison",
             "status": "condition_matched_trace_comparison" if eligible else "diagnostic_only",
             "conditions": compatibility, "represented_population_fraction": coverage,
             "identical_prediction_reference_source": identical_source,
             "source_files": {"prediction": ps, "reference": rs},
-            "evaluation_manifest_sha256": sha256_file(manifest_path), "regions": results,
+            "evaluation_manifest_sha256": manifest_hash, "prediction_report_sha256": prediction_hash,
+            "regions": results,
             "fitting_performed": False, "peak_normalization_performed": False,
             "experimental_predictor_validated": False,
             "limitations": ["Trace metrics do not independently validate predictor provenance, population completeness, uncertainty, or molecular transfer.",
                             "Region widths are moment-equivalent, not peak-by-peak fitted FWHM."]}
 
 
-def write_evaluation(manifest_path: Path, output: Path) -> dict:
+def write_evaluation(manifest_path: Path, output: Path, *, prediction_report: Path | None = None) -> dict:
     """Evaluate and preserve a report without overwriting conflicting evidence."""
-    report = evaluate_manifest(manifest_path)
+    report = evaluate_manifest(manifest_path, prediction_report=prediction_report)
     content = json.dumps(report, indent=2, allow_nan=False)+"\n"
     output = Path(output)
     if output.exists() and output.read_text() != content:
