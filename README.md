@@ -1,67 +1,143 @@
 # STORCA
 
-STORCA is a command-line toolbox for investigating a known molecular structure and its infrared spectrum. Start with a SMILES string to generate a molecule report, find links to available reference spectra, or run an optional quantum IR calculation. If you already have numerical traces, compare their bands under declared sample and measurement conditions.
+**Predict how an infrared measurement changes when you change the sample.**
+Start with a known molecule. Calculate how pressure redistributes absorption
+between molecular species, compare two measured spectra, or design a measurement
+that can distinguish two explanations. Each result identifies the assumptions
+behind it.
 
-## Install
+## Install and try it
 
-Use Python 3.11 or 3.12 on macOS or Linux. Run these commands inside a checkout of the repository.
+Use Python 3.11 or 3.12 on macOS or Linux. Start in a clean checkout.
+If upgrading from an earlier research tree, use a fresh clone or move
+old generated `build/` and `storca.egg-info/` directories aside first.
+A virtual environment alone cannot exclude stale files from a local build.
+
+From this checkout, run
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install .
 storca doctor
+storca predict 'CC(=O)O' --output acid
 ```
 
-The molecule and comparison commands work offline after installation. ORCA and xTB are separate programs used by the quantum workflows. If you have them outside your shell's search path, set `STORCA_ORCA_BIN` or `STORCA_XTB_BIN` to the corresponding executable and run `storca doctor` again. The version of ORCA you install determines its own platform and MPI requirements.
+This example runs offline on a laptop, with zero quantum jobs. Open
+`acid/association.png` or the vector PDF. The folder also contains molecular
+coordinates in XYZ format, CSVs of populations and line areas, and
+`study.json` with the inputs, predictions and source hashes. Use a fresh output
+folder for each study or omit `--output` for a timestamped run.
 
-## Describe a molecule
+### Why can a small population dominate an IR band?
+
+At **298 K and 0.01 Torr** the computational model puts about **4.2%** of
+the acetic acid units in dimers. Those dimers contribute about **55%** of
+the integrated area of the two selected O–H modes. Their modeled O–H
+stretch is very intense. An area fraction can therefore give a misleading
+impression of the amount present.
+
+The demonstration uses [published computational inputs](benchmarks/association/SOURCES.md).
+It compares an isolated monomer, a fixed mixture, a vapor NMR equilibrium
+fit and a computed equilibrium. The equilibrium, absorption and experimental
+design are calculated locally. Four harmonic lines describe selected C=O
+and O–H responses. No experimental widths are inferred. See the
+[benchmark and its errors](benchmarks/README.md).
 
 ```sh
-storca molecule 'CCO' --output ethanol
-storca molecule 'CCO' --lookup --output ethanol-with-references
+storca predict 'CC(=O)O' --temperature 340 --pressure-torr 0.01,0.1,1
+storca predict 'CC(=O)O' --loading-mM 0.001,0.01,0.05
+python benchmarks/association/score.py
 ```
 
-The report includes the formula, charge, functional-group patterns, a 2D PNG, and an initial XYZ where RDKit can generate one. `--lookup` submits the structure to PubChem and records exact-identity metadata, attributed descriptions and technique-specific reference links when available. The links may lead to IR, Raman, or NMR records. A small curated index also links to NIST IR records for ethanol, acetaldehyde and dimethylamine without a lookup. Reference data stay at the source.
+Acetic acid is the bundled association system. Supply a documented two-species
+[model](storca/data/acetic_acid.json) with `--model` for another ideal vapor.
+For other structures, start with `molecule` or `spectrum`.
 
-The report also shows examples from a small literature-backed reaction catalog. The initial catalog covers esterification for a narrow set of alcohols and carboxylic acids. Add `--partner 'CC(=O)O'` to the ethanol command to match the documented pair. The report identifies the reactive site and conditions of the precedent and labels analogues explicitly.
+## From a sample to a measurement
 
-## Calculate or compare IR
+| I want to… | Start with |
+| --- | --- |
+| See structures, descriptors and reference links | `storca molecule 'CCO' --output ethanol` |
+| Calculate an IR spectrum from a structure | `storca spectrum --smiles 'CCO' --phase gas --dry-run` |
+| Test a solvent approximation | `storca spectrum --smiles 'CCO' --cpcm water --dry-run` |
+| Reuse an unscaled ORCA minimum to test an isotope at atom 3 | `storca isotope parent.hess --replace 3=2` |
+| Model transmission or planar ATR | [Physical measurement inputs](METHODS.md#physical-ir-and-measurement) |
+| Compare a prediction with a measurement | [IR comparison manifest](examples/ir-check/manifest.json) |
+| Find which gas cell can distinguish an impurity from extra host | [Experiment design](examples/ir-design/README.md) |
+
+### Compare two conditions
+
+Supply a molecular width **only** to explore an assumed line shape. These
+commands use an illustrative 6 cm⁻¹ molecular Gaussian and a 0.5 cm⁻¹
+Gaussian instrument. They calculate a signed absorbance difference for the
+theoretical model D, including the changing column amount.
 
 ```sh
-# Calculate an ordinary relative harmonic spectrum using ORCA.
-storca spectrum --smiles 'CCO'
-
-# Preview the condition-aware route for neat liquid methanol.
-storca spectrum --smiles 'CO' --phase liquid --dry-run
+storca predict 'CC(=O)O' --pressure-torr 0.1,1 --assume-width 6 --output cell
+storca ir-change cell/D-01.json cell/D-02.json --window 1740,1860 --output change
 ```
 
-With an explicit phase, STORCA selects its condition-aware workflow. For eligible neat liquids, it uses xTB to sample local environments and ORCA to resolve selected vibrational responses. It reports whether their widths are supported by the sampled environments and keeps the monomer result available. Solution and solid calculations report the scope of the molecular approximation. Each run writes a `spectrum-report.json` alongside the plots and CSVs, with settings, evidence paths and any comparison-ready trace. `storca spectrum-resume RUN_DIRECTORY` continues compatible work. `storca spectrum-finalize RUN_DIRECTORY` rebuilds outputs from completed conformers.
-
-For an isolated-gas model, provide concentration in mol/L to get an absolute absorption coefficient. Add path length in mm to get modeled gas-cell absorbance through the physical transmission renderer.
-
-```sh
-storca spectrum --smiles 'CO' --phase gas --pressure 0.01 \
-  --concentration 0.0004034 --path-length 10
-```
-
-This assumes the analyte is distributed among the selected isolated conformers. Harmonic line positions, the assumed linewidth and the modeled conformer distribution remain visible in the report.
-
-Two offline examples exercise rendering and comparison without ORCA.
+Open `change/change.pdf` to see the two traces and their difference. A
+moving centroid can result from changing populations even with **fixed**
+molecular frequencies. For measured spectra, use two
+[trace descriptors](examples/ir-change/README.md). These other offline examples
+use synthetic data.
 
 ```sh
 storca ir-render examples/ir-physical/render.json --output gas-cell
 storca ir-check examples/ir-check/manifest.json --output comparison.json
+storca ir-design examples/ir-design/manifest.json --output design.json
 ```
 
-Both examples use synthetic traces. For your own data, copy the [comparison manifest](examples/ir-check/manifest.json) and declare the observed CSV columns, quantity, conditions and wavenumber windows. If you have a STORCA prediction, omit the manifest's `predicted` object and pass `--prediction RUN_DIRECTORY/spectrum-report.json`. A physical render's `render.json` also works. Use `--relative-shape` when comparing a relative trace with measured absorbance or transmittance. That mode compares positions and shapes after independently normalizing each trace and cannot score absolute strength.
+To compare against your own prediction, replace the observed input and
+windows, omit `predicted` from the comparison manifest and pass
+`--prediction RUN_DIRECTORY/spectrum-report.json` or a physical `render.json`.
+Use `--relative-shape` for relative predictions against measured transmission
+or absorbance. This forfeits absolute strength comparisons.
 
-`storca ir-evaluate-physical` compares absorption coefficients in physical units. [Methods](METHODS.md) describes its input and the optional transmission and ATR input contracts.
+### Learn from two pressures
 
-## Scope and development
+If both band areas can be resolved at each pressure, the change in their ratio
+can cancel an unknown but constant relative intensity. Try these **simulated**
+dimer/monomer ratios and a hypothetical 5% error bound per ratio.
 
-[Limitations](LIMITATIONS.md) describes what each result can support. [The IR roadmap](ROADMAP.md) tracks the work needed to predict physical band shapes across conditions. [The spectroscopy benchmarks](benchmarks/README.md) describe the retained development evidence.
+```sh
+storca infer-association 0.004,1.5 0.0208814,3.3067304 --temperature 298 --relative-bound .05
+```
 
-The reaction-network, kinetics and lifetime workflows are a separate research effort. Their previously committed implementation is available in [the historical STORCA research tree](https://github.com/thequestfor/storca/tree/550f38c).
+The result includes the feasible range of the equilibrium constant under
+the assumptions. Measurements too close to a limiting law can leave it
+unresolved. The [physical reasoning](docs/physics.md) explains when this works.
 
-To run the software checks, install `'.[dev]'` and run `python -m pytest`. The default suite does not launch external chemistry calculations.
+## Molecular calculations and data sources
+
+`molecule` includes a 2D image and an initial XYZ where RDKit supports it.
+Add `--lookup` to send the structure to PubChem for exact-identity enrichment,
+attributed descriptions and available IR, Raman or NMR reference links.
+The offline index links to NIST IR records for three molecules. A small
+catalog labels literature reaction examples and structural analogues.
+
+ORCA and xTB are separate installations for native calculations. Set
+`STORCA_ORCA_BIN` and `STORCA_XTB_BIN` when needed. Check `storca doctor`.
+ORCA has its own licensing and MPI requirements. Add `'.[trajectory]'` for
+optional trajectory readers. No native campaign is needed for the vapor study.
+
+`spectrum` without a phase requests a relative harmonic spectrum. A declared
+phase selects the condition-aware route. Gas concentration in mol/L permits
+conditional absolute absorption and a path in mm permits gas-cell rendering.
+For eligible neat liquids, xTB samples possible local environments and ORCA
+can refine selected responses. Preview the work with `--dry-run` before
+committing compute. `spectrum-resume RUN_DIRECTORY` continues compatible native
+work and `spectrum-finalize RUN_DIRECTORY` rebuilds outputs from retained results.
+
+## Scientific scope
+
+Read [methods](METHODS.md), [limitations](LIMITATIONS.md) and the
+[scientific roadmap](ROADMAP.md). Reaction discovery, kinetics and
+chemical fate are separate research. The [historical source](https://github.com/thequestfor/storca/tree/550f38c)
+retains the earlier combined project.
+
+For development, install with `python -m pip install '.[dev]'` and run
+`python -m pytest`. The default suite uses offline fixtures. GitHub checks
+build the wheel and exercise it outside the checkout.

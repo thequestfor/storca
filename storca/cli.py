@@ -94,6 +94,147 @@ def ir_check(
     typer.echo(f"IR comparison: {output}")
 
 
+def _series(text):
+    return None if text is None else [float(item) for item in text.split(",")]
+
+
+@app.command()
+def predict(
+    smiles: Annotated[str, typer.Argument(help="Monomer SMILES. Acetic acid has a bundled vapor model.")],
+    output: Annotated[Optional[Path], typer.Option(help="Directory for the study.")] = None,
+    temperature: Annotated[Optional[float], typer.Option(help="Temperature in K, defaults to model reference.")] = None,
+    pressure_torr: Annotated[Optional[str], typer.Option(help="Comma-separated monomer + dimer pressures in Torr.")] = None,
+    loading_mm: Annotated[Optional[str], typer.Option("--loading-mM", help="Monomer equivalents (mmol/L) instead of pressures.")] = None,
+    path_length: Annotated[float, typer.Option(help="Gas-cell path in mm.")] = 130.,
+    assume_width: Annotated[Optional[float], typer.Option(help="Opt in to Gaussian molecular width scenario (FWHM in cm^-1).")] = None,
+    resolution: Annotated[Optional[float], typer.Option(help="Gaussian instrument FWHM for that scenario (default 0.5 cm^-1).")] = None,
+    model: Annotated[Optional[Path], typer.Option(help="Alternative species, thermochemistry and IR inputs in JSON.")] = None,
+) -> None:
+    """Predict association and selected IR bands across an ideal vapor series."""
+    from .association_report import write_study
+    try:
+        directory = output or create_run_directory(Path("runs"), "association")
+        report, seconds = write_study(
+            smiles, directory, model_path=model, temperature=temperature, path_mm=path_length,
+            pressures=_series(pressure_torr), loadings=_series(loading_mm), width=assume_width, resolution=resolution)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, ArithmeticError) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"{report['model']['name']} vapor   {report['temperature_K']:g} K   {path_length:g} mm")
+    typer.echo("Fraction of monomer units in dimers     C = reference thermodynamics   D = theory")
+    label = "Pressure, Torr" if report["control"] == "species_pressure_torr" else "Loading, mM"
+    typer.echo(f"{label:>15}         C         D      Dimer share of modeled IR area (D)")
+    for p in report["points"]:
+        c, d = p["C"], p["D"]
+        shares = "    ".join(f"{name} {v['dimer_area_fraction']:.1%}" for name, v in d["bands"].items())
+        typer.echo(f"   {p['input']:>12.5g}  {c['fraction_of_units_paired']:9.1%} "
+                   f"{d['fraction_of_units_paired']:9.1%}      {shares}")
+    design = report["design"]
+    if "recommended_pair" in design:
+        p1, p2 = design["recommended_pair"]["pressures_torr"]
+        typer.echo(f"Most sensitive pair for K under equal fractional precision: {p1:g} and {p2:g} Torr.")
+        bound = design["recommended_pair"]["C_D_fractional_error_threshold_per_ratio"]
+        typer.echo(f"Separating C and D point predictions requires <{bound:.2%} error per area ratio.")
+        typer.echo("This precision target excludes uncertainty in the models and pressures.")
+    if "reference_fit_uncertainty" in report:
+        typer.echo(f"NMR fit uncertainty in ln K (C only): {report['reference_fit_uncertainty']['sd_log_K']:.3f} SD.")
+        if report["reference_fit_uncertainty"].get("theory_inside_fit_sensitivity"):
+            typer.echo("The theory response lies within the reference fit's ±1 SD sensitivity range.")
+    typer.echo("Dimerization changes the relative strengths of the two species' bands.")
+    typer.echo("Selected harmonic modes only. No experimental line shape or accuracy claim.")
+    if assume_width is not None:
+        typer.echo(f"Additional Gaussian scenario assumes {assume_width:g} cm^-1 molecular width.")
+    typer.echo(f"Offline calculation and plots in {seconds:.2f} s. Report: {directory / 'study.json'}")
+
+
+@app.command(name="infer-association")
+def infer_association(
+    pressures: Annotated[str, typer.Argument(help="Low,high species pressures (Torr) at fixed temperature.")],
+    ratios: Annotated[str, typer.Argument(help="Corresponding dimer/monomer integrated band area ratios.")],
+    temperature: Annotated[float, typer.Option(min=0., help="Common temperature in kelvin.")],
+    relative_bound: Annotated[Optional[float], typer.Option(help="Maximum fractional error per ratio (e.g. 0.05).")] = None,
+    standard_torr: Annotated[float, typer.Option(help="Standard-state pressure (Torr).")] = 760.,
+) -> None:
+    """Infer dimensionless K with an unknown but constant band strength ratio."""
+    from .association import infer_pair, _number
+    try:
+        p1, p2 = _series(pressures)
+        r1, r2 = _series(ratios)
+        result = infer_pair(p1, p2, r1, r2, standard=standard_torr, relative_bound=relative_bound)
+        result.update(temperature_K=_number(temperature, "temperature"), pressures_torr=[p1, p2],
+                      integrated_ratios=[r1, r2],
+                      assumptions="Ideal 2M ⇌ D, exact pM+pD, resolved intrinsic areas, constant strength ratio at both pressures.")
+    except (ValueError, ArithmeticError) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(json.dumps(result, indent=2, allow_nan=False))
+
+
+@app.command(name="ir-change")
+def ir_change(
+    before: Annotated[Path, typer.Argument(help="First trace descriptor or prediction report.")],
+    after: Annotated[Path, typer.Argument(help="Second trace descriptor or prediction report.")],
+    window: Annotated[str, typer.Option(help="Lower,upper wavenumbers in cm^-1.")],
+    output: Annotated[Optional[Path], typer.Option(help="Directory for plots and signed after-minus-before differences.")] = None,
+) -> None:
+    """Measure a spectral change between two samples or instrument settings."""
+    from .ir_change import write_ir_change
+    try:
+        low, high = _series(window)
+        directory = output or create_run_directory(Path("runs"), "ir-change")
+        result = write_ir_change(before, after, directory, window=(low, high))
+    except (KeyError, TypeError, OSError, ValueError, ArithmeticError) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"After minus before · {result['status'].replace('_', ' ')}")
+    for name, value in result["after_minus_before"].items():
+        if isinstance(value, (float, int)):
+            typer.echo(f"{name}: {value:+.5g}")
+    typer.echo(f"Report: {directory / 'change.json'}")
+
+
+@app.command(name="isotope")
+def isotope(
+    hessian: Annotated[Path, typer.Argument(help="Unscaled ORCA .hess file from a molecular minimum.")],
+    replace: Annotated[list[str], typer.Option("--replace", help="One-based atom number=mass number, e.g. 3=2 for H→D. Repeat for more sites.")],
+    output: Annotated[Optional[Path], typer.Option(help="Directory for the matched IR sticks.")] = None,
+) -> None:
+    """Predict isotope shifts using a retained Hessian and dipole derivatives."""
+    from .isotope import write_isotope
+    try:
+        directory = output or create_run_directory(Path("runs"), "isotope")
+        report = write_isotope(hessian, replace, directory)
+    except (ValueError, RuntimeError, OSError, ArithmeticError) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo("Largest harmonic shifts (cm^-1). Check mode overlaps for mixing.")
+    for row in sorted(report["modes"], key=lambda item: abs(item["shift_cm_1"]), reverse=True)[:5]:
+        typer.echo(f"{row['parent_cm_1']:.2f} → {row['isotope_cm_1']:.2f}   "
+                   f"shift {row['shift_cm_1']:+.2f}   overlap {row['overlap']:.3f}")
+    typer.echo(f"Parent replay max. difference {report['parent_max_error_cm_1']:.4g} cm^-1. No native jobs.")
+    typer.echo(f"Report: {directory / 'isotope.json'}")
+
+
+@app.command(name="ir-design")
+def ir_design(
+    manifest: Annotated[Path, typer.Argument(help="Gas-cell impurity, calibration, noise and setup manifest.")],
+    output: Annotated[Path, typer.Option(help="Destination for the design report.")] = Path("ir-design.json"),
+) -> None:
+    """Rank gas-cell FTIR settings for detecting a specified impurity."""
+    from .ir_design import write_ir_design
+
+    try:
+        report = write_ir_design(manifest, output)
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"Design decision: {report['status'].replace('_', ' ')}")
+    for setup in report["setups"]:
+        if "target" in setup:
+            qualifier = f"{setup['target']['power']:.1%} modeled power lower bound"
+        else:
+            qualifier = "insufficient usable channels"
+        typer.echo(f"{setup['name']} ({setup['path_length_mm']:g} mm): {qualifier}")
+    if report["recommended_setup"]:
+        typer.echo(f"Recommended setup under the declared model: {report['recommended_setup']}")
+    typer.echo(f"Design report: {output}")
+
+
 @app.command(name="ir-render")
 def ir_render(
     manifest: Annotated[Path, typer.Argument(help="Physical spectrum and measurement settings JSON.")],
@@ -377,7 +518,8 @@ def spectrum(
     max_absorbance: Annotated[float, typer.Option(rich_help_panel="Advanced model settings", min=0.01, help="Deepest plotted absorbance for transmittance display.")] = 1.0,
     phase: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="Set sample phase to request condition modeling: gas, solution, liquid, or solid.")] = None,
     measurement: Annotated[str, typer.Option(rich_help_panel="Sample and measurement", help="Measurement for experimental model: auto, ATR, transmission, or gas-cell.")] = "auto",
-    solvent: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="Solvent identity, or 'neat' for a pure liquid.")] = None,
+    solvent: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="Solvent metadata, or 'neat' for a pure liquid.")] = None,
+    cpcm: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="Use continuum solvation for Opt and Freq (water, ethanol, methanol or acetonitrile).")] = None,
     composition: Annotated[Optional[str], typer.Option(rich_help_panel="Sample and measurement", help="JSON mapping of component identities to nonnegative fractions.")] = None,
     concentration: Annotated[Optional[float], typer.Option(rich_help_panel="Sample and measurement", min=0.000001, help="Analyte concentration in mol/L when known.")] = None,
     path_length: Annotated[Optional[float], typer.Option(rich_help_panel="Sample and measurement", min=0.000001, help="Transmission or gas-cell path length in mm.")] = None,
@@ -395,6 +537,14 @@ def spectrum(
     dry_run: Annotated[bool, typer.Option(rich_help_panel="Compute and outputs", help="Write and print the adaptive calculation plan without running ORCA.")] = False,
 ) -> None:
     """Compute harmonic IR from a SMILES, with optional sample conditions."""
+    if cpcm is not None:
+        cpcm = cpcm.strip().lower()
+        if cpcm not in {"water", "ethanol", "methanol", "acetonitrile"}:
+            raise typer.BadParameter("CPCM supports water, ethanol, methanol or acetonitrile")
+        if ((phase or "solution").lower() != "solution" or (solvent or cpcm).lower() != cpcm
+                or (spectrum_model or "experimental").lower() != "experimental"):
+            raise typer.BadParameter("CPCM needs a consistent solution phase, solvent and condition-aware model")
+        phase, solvent = "solution", cpcm
     wants_conditions = phase is not None or any(value is not None for value in (
         pressure, solvent, composition, concentration, path_length, atr_crystal,
         atr_incidence_angle, sample_refractive_index,
@@ -417,12 +567,17 @@ def spectrum(
     run_dir = create_run_directory(output_dir, name or "spectrum")
     try:
         profile = harmonic_method_profile(method_profile)
+        if cpcm:
+            profile["orca_keywords"] = [*profile["orca_keywords"], f"CPCM({cpcm.upper()})"]
+            profile["continuum_solvent"] = cpcm
         resolved_scale_factor, scale_factor_source = resolve_scale_factor(method_profile, scale_factor)
         canonical_smiles = sanitize_smiles(smiles)
         from rdkit import Chem
         molecule = Chem.MolFromSmiles(canonical_smiles)
         if len(Chem.GetMolFrags(molecule)) != 1:
             raise typer.BadParameter("Spectrum requires one connected species. Run molecule to describe mixtures.")
+        if any(atom.GetIsotope() for atom in molecule.GetAtoms()):
+            raise typer.BadParameter("XYZ generation loses isotope masses. Use isotope on a retained parent Hessian.")
         graph_charge = Chem.GetFormalCharge(molecule)
         if charge is not None and charge != graph_charge:
             raise typer.BadParameter("Charge disagrees with the SMILES. Specify the intended ion in the SMILES.")
@@ -509,6 +664,10 @@ def spectrum(
             "spectrum_model": spectrum_model,
             "fidelity": fidelity,
             "experimental_condition_details": experimental_condition_details,
+            "harmonic_method_profile": profile,
+            "environment_scope": ("CPCM for optimization and frequencies only. Initial seeds lack solvent. "
+                                  "No explicit solvent, solvent spectrum or solution population validation."
+                                  if cpcm else "Solvent labels alone do not change the electronic calculation."),
             "maximum_monomer_jobs": effective_max_conformers,
             "maximum_cluster_jobs": orca_allocation["reserved_environment_jobs"],
             "maximum_total_orca_jobs": max_orca_jobs,

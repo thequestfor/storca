@@ -122,6 +122,13 @@ def write_spectrum_products(run_dir: Path, artifacts: dict) -> dict:
     else:
         scope = "harmonic_conformers" if metadata["spectrum_model"] == "raw" else "practical_display"
 
+    method = metadata.get("harmonic_method_profile") or {}
+    continuum = method.get("continuum_solvent")
+    if continuum:
+        if (condition.get("phase") != "solution" or condition.get("solvent") != continuum
+                or f"CPCM({continuum.upper()})" not in method.get("orca_keywords", [])):
+            raise ValueError("Stored continuum profile and sample conditions disagree")
+        scope = "condition_modeled_continuum_conformers"
     display = Path(artifacts["spectrum_csv"])
     with display.open(newline="") as handle:
         _, column = next(csv.reader(handle))
@@ -135,7 +142,7 @@ def write_spectrum_products(run_dir: Path, artifacts: dict) -> dict:
         )
         if physical_comparison is not None:
             comparison = physical_comparison
-    elif scope == "condition_modeled_local_environments":
+    elif scope in {"condition_modeled_local_environments", "condition_modeled_continuum_conformers"}:
         optical = {"status": "requires_qualified_phase_population"}
 
     report = {
@@ -145,6 +152,9 @@ def write_spectrum_products(run_dir: Path, artifacts: dict) -> dict:
         "status": "modeled",
         "smiles": metadata.get("smiles"),
         "condition": condition,
+        "method": method,
+        "continuum_scope": ("Dielectric response in Opt and Freq only. No specific solvent contacts or bulk populations."
+                            if continuum else None),
         "display": {"path": display.name, "plot": Path(artifacts["spectrum_png"]).name,
                     "sha256": sha256_file(display), "column": column, "intensity_basis": "relative_display"},
         "evidence": {

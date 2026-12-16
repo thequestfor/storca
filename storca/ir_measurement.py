@@ -172,13 +172,25 @@ def _finish(wave, numerator, denominator, *, instrument, condition, source_array
     if np.any(sampled_reference <= 0):
         raise ValueError("Instrument reference intensity underflow")
     intrinsic = numerator / denominator
-    measured = _blur(numerator, kernel) / sampled_reference
+    sampled_signal = _blur(numerator, kernel)
+    measured = sampled_signal / sampled_reference
     with np.errstate(divide="ignore"):
         intrinsic_a = -np.log10(intrinsic) if intrinsic_absorbance is None else intrinsic_absorbance
         measured_a = -np.log10(measured)
     trusted = np.ones(wave.shape, dtype=bool)
     half = len(kernel) // 2
+    tail_limited = np.zeros_like(trusted)
     if half:
+        # A finite log can be very wrong in a black band. For the sampled
+        # Gaussian, the integral from the last included point bounds the
+        # omitted mass. With endpoint extension each convolution can change
+        # by at most that fraction of the input range. Require 0.1% per arm.
+        tail = math.erfc(instrument.kernel_truncation_sigma / math.sqrt(2))
+        tail_limited = ((sampled_signal < 1000 * tail * np.ptp(numerator))
+                        | (sampled_reference < 1000 * tail * np.ptp(denominator)))
+        # Preserve exact underflow as +inf. Keep the edge mask contiguous
+        # so downstream comparison cannot interpolate across a rejected band.
+        measured_a[tail_limited & (measured > 0)] = np.nan
         trusted[:half] = False
         trusted[-half:] = False
     hashes = {name: _array_hash(value) for name, value in source_arrays.items()}
@@ -193,6 +205,8 @@ def _finish(wave, numerator, denominator, *, instrument, condition, source_array
         "operation_order": "convolve_sample_and_reference_intensities_then_ratio_then_negative_log10",
         "edge_policy": "constant_endpoint_extension_with_guard_band_mask",
         "trusted_points": int(trusted.sum()), "points": len(wave),
+        "kernel_tail_limited_points": int(tail_limited.sum()),
+        "kernel_tail_relative_tolerance_per_arm": .001 if half else None,
         "zero_measured_ratio_points": int(np.count_nonzero(measured == 0)),
         "array_hashes": hashes, "experimental_validation": "not_established_by_rendering",
         "implementation_sources": {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()

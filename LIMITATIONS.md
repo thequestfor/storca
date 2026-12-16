@@ -12,3 +12,45 @@
 | IR comparison | A local comparison of specified regions. Positional agreement neither establishes sample identity nor validates the underlying physical model. |
 
 The product computes vibrational IR. Raman and NMR links from source records are lookup results. The toolbox supplies no general unknown-structure identification or experimental safety assessment. Native quantum calculations require a locally installed compatible ORCA, and selected sampling workflows also need xTB.
+
+## How far the new predictions travel
+
+- **Vapor association.** The bundled system is ideal acetic acid vapor with
+  one monomer and one cyclic dimer, 298–373.15 K and a maximum modeled species
+  pressure of 1.5 Torr. This is a study domain, with limited experimental
+  checks. Other aggregates, condensation, wall losses, kinetic trapping,
+  temperature-dependent molecular strengths and pressure broadening are
+  absent. The response consists of four published harmonic lines. Reference
+  structures and line calculations come from different methods. A custom
+  model supplies inputs, with scientific applicability left to the user.
+- **Uncertainty.** Reference-fit sensitivity includes correlated H and S.
+  It omits incomplete speciation, electronic-structure error and experimental
+  systematics. Variation between models is a diagnostic. No calibrated
+  prediction interval is available. Reported experimental summaries and
+  synthetic recovery have different evidential roles.
+- **Inference.** The two-pressure inversion assumes equilibrium, exact
+  species pressures, one common temperature and resolved intrinsic areas
+  with constant strength ratio. A changing path cancels in each ratio only
+  if the areas scale linearly. Detector saturation, limited resolution or
+  other species can break that assumption. Either limiting pressure law
+  can make the constant unidentifiable.
+- **Solvent and isotopes.** CPCM input generation has software checks only.
+  It lacks specific solvation, exchange, solvent absorption and validated
+  populations. The isotope calculation reuses a fixed Born–Oppenheimer
+  surface and geometry. Mode mixing can obscure assignments. It supplies
+  no isotope-dependent free energies or measured shifts.
+- **Condensed phases.** Cluster occupancy is conditional on the sampling
+  protocol. One embedded methanol response survives as a local diagnostic.
+  Bulk sampling failed quantitative checks and the later validation stopped
+  early. Static spreads do not establish dephasing, exchange or vibrational
+  lifetimes. Crystal packing and solid phonons are outside the model.
+- **Signed changes.** Unspecified conditions, different normalization,
+  missing components and baseline errors can dominate. A difference can
+  reveal model failure without identifying its cause. Modeled Gaussian
+  widths, measured FWHM and the physical origins of broadening are distinct.
+- **Gas-cell design.** Power bounds are conditional on pure standards,
+  additive absorption, stationary known Gaussian noise in transmission,
+  the specified baseline model and one preselected test. Noise estimated
+  from the same scan, clipping, model errors or scanning several candidates
+  require new calibration. An unresolved contrast leaves open the possibility
+  that a different experiment would work.

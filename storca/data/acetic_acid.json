@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "name": "Acetic acid",
+  "smiles": "CC(=O)O",
+  "species": ["trans monomer", "cyclic dimer with two O–H···O contacts"],
+  "temperature_K": [298.0, 373.15],
+  "species_pressure_limit_torr": 1.5,
+  "standard_pressure_torr": 760.0,
+  "reference_temperature_K": 298.0,
+  "reference_pressure_torr": 0.1,
+  "study_pressures_torr": [0.004, 0.01, 0.03, 0.1, 0.3, 1.0, 1.5],
+  "thermochemistry": {
+    "reference": {
+      "enthalpy_kcal_mol": -15.38, "entropy_cal_mol_K": -36.6,
+      "source": "https://doi.org/10.3390/molecules25092150",
+      "method": "Table 2, experimental FEP-insert vapor NMR fit at 298.15–373.15 K"
+    },
+    "theory": {
+      "enthalpy_kcal_mol": -15.46, "entropy_cal_mol_K": -37.12,
+      "source": "https://doi.org/10.3390/molecules25092150",
+      "method": "Table 2, composite CCSD(T)/CBS and MP2/aug-cc-pVTZ thermal terms"
+    }
+  },
+  "response": {
+    "source": "https://doi.org/10.1016/j.molstruc.2003.07.010",
+    "method": "Table 5, reported B3LYP/6-31++G(d,p) harmonic sticks, no additional scaling",
+    "bands": [
+      {"label": "C=O", "monomer_cm_1": 1822, "monomer_km_mol": 357, "dimer_cm_1": 1764, "dimer_km_mol": 850},
+      {"label": "O–H", "monomer_cm_1": 3754, "monomer_km_mol": 60, "dimer_cm_1": 3148, "dimer_km_mol": 3420}
+    ]
+  }
+}

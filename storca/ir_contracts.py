@@ -159,7 +159,7 @@ def condition_compatibility(predicted: Mapping, reference: Mapping) -> dict:
             if abs(float(left_value) - float(right_value)) > 2.0:
                 mismatches.append(key)
         elif key == "pressure_bar":
-            if not math.isclose(float(left_value), float(right_value), rel_tol=0.05, abs_tol=0.05):
+            if not math.isclose(float(left_value), float(right_value), rel_tol=0.05):
                 mismatches.append(key)
         elif str(left_value).lower() != str(right_value).lower():
             mismatches.append(key)
@@ -170,7 +170,8 @@ def condition_compatibility(predicted: Mapping, reference: Mapping) -> dict:
             unknown.append("solvent")
         elif str(left_solvent).lower() != str(right_solvent).lower():
             mismatches.append("solvent")
-    if phases == {"solution"}:
+    if phases == {"solution"} or (phases == {"gas"} and any(
+            cond.get("concentration_mol_L") is not None for cond in (left, right))):
         left_concentration, right_concentration = left.get("concentration_mol_L"), right.get("concentration_mol_L")
         if left_concentration is None or right_concentration is None:
             unknown.append("concentration_mol_L")
@@ -298,7 +299,7 @@ def intrinsic_condition_compatibility(predicted: Mapping, reference: Mapping) ->
             if abs(a - b) > 2.0:
                 mismatches.append(key)
         elif key in {"pressure_bar", "resolution_cm_1"}:
-            if not math.isclose(a, b, rel_tol=0.02, abs_tol=1e-6):
+            if not math.isclose(a, b, rel_tol=0.02):
                 mismatches.append(key)
         elif str(a).lower() != str(b).lower():
             mismatches.append(key)

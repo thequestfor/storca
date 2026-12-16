@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "study": "Retrospective acetic acid vapor comparison. Literature summaries were visible before specification. No training or optimization.",
+  "prediction_sha256": "2ce11a157293585d4f22db80c5152842a3f139639e1696ca6951fce5b2a2d4ef",
+  "settings": {"temperature_K": 298, "path_length_mm": 130},
+  "selection": "All pressure points in the input file. B freezes the molecular ratio of C at the reference condition. D supplies the prospective measurement design.",
+  "scoring": "Signed C=O center and splitting errors in cm^-1, signed log(K_model/K_IR) at the same standard pressure and absolute difference in standard Gibbs energy. A has no dimer splitting or finite log K, B has no consistent K. No spectral RMSE, linewidth or experimental power claim.",
+  "transfer_check": "Recover K from two exact model-generated band ratios with identical line strengths across pressure, then repeat after a common rescaling. Numerical closure only."
+}
