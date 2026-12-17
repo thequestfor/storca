@@ -153,3 +153,61 @@ These are proposed research tests. They carry no release or validation claim.
    Freeze optical settings and compare changes in width and asymmetry across
    temperatures. Reject the added complexity if errors fail to improve beyond
    repeatability. Independent relaxation or 2D IR data can test the mechanism.
+
+## Association from structure
+
+**Search versus equilibrium.** A few well-chosen intermolecular orientations can
+reach basins that repeated monomer embedding misses. [ETKDG](https://pubmed.ncbi.nlm.nih.gov/32155061/)
+supplies a reproducible small starting set. STORCA aligns two generic donor
+arms and acceptor targets, then rotates about their common target axis.
+One-sided, electrostatic and surface starts hedge against this bias. Relax
+each retained seed without constraints using [GFN2-xTB](https://pubmed.ncbi.nlm.nih.gov/30741547/).
+Its multipole and dispersion model makes it useful for triage. Its energy order
+can miss the strongest absorber. Repeated visits by a generator or a restrained
+trajectory have no equilibrium interpretation here. [GOAT](https://pubmed.ncbi.nlm.nih.gov/39959942/)
+would be a useful independent search for missed basins on flexible systems.
+Run such a comparison separately with matched computational spending.
+
+**Choice of Hamiltonian.** [r²SCAN-3c](https://pubmed.ncbi.nlm.nih.gov/33588555/)
+combines a tailored triple-zeta basis, dispersion and geometrical counterpoise.
+Use the [complete ORCA composite](https://www.faccts.de/docs/orca/6.1/manual/contents/modelchemistries/3cmethods.html).
+Do not add a second empirical dispersion or counterpoise term. Residual basis
+superposition, density and correlation errors remain. Compare same-geometry
+monomer and dimer differences with a larger-basis independent calculation if
+the observable changes appreciably under the ±5 kJ/mol stress. Never select a
+method by fitting the observed equilibrium.
+
+**Counting states.** [Rotation and permutation symmetry](https://pubmed.ncbi.nlm.nih.gov/21141931/)
+and [conformational entropy](https://pubmed.ncbi.nlm.nih.gov/33759518/) enter at
+different steps. Swapping the two molecules in a coordinate file supplies no
+new well. An actual proper rotation that exchanges fragments does reduce the
+rotational partition function. A second independent, equal-free-energy
+monomer conformer doubles the monomer partition sum and reduces K by four
+when the dimer set is unchanged. This is why a dimer-only search can be
+misleading. An unresolved internal rotor or a pair of torsional wells sampled
+as both separate conformers and one free rotor requires dedicated treatment.
+
+**Soft motions and reference state.** Follow the [ORCA frequency controls](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/frequencies.html)
+and check the printed [thermochemistry](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/thermochemistry.html).
+Alongside harmonic entropy, use a [Grimme-type interpolation](https://pubmed.ncbi.nlm.nih.gov/22782805/)
+between harmonic and free-rotor entropy with weight 1/[1+(100 cm⁻¹/ν)⁴] on
+the harmonic term and limiting inertia 10⁻⁴⁴ kg m². Keep energies unchanged.
+This tests sensitivity to very weak intermolecular modes. It cannot recover a
+barrier, tunneling splitting or dissociation continuum. If influential, use
+relaxed torsional potentials, symmetry-consistent hindered-rotor state sums
+and an explicit check for overlap with the conformer ensemble.
+
+For a gas reference change, K° scales with the new standard pressure for this
+reaction, leaving physical populations invariant. The [standard-state
+conversion](https://onlinelibrary.wiley.com/doi/full/10.1002/anie.202205735)
+to a concentration reference adds ΔnRT ln(RTc°/p°) to ΔG° with Δn = −1.
+This conversion alone supplies no solvation, activity coefficient or competing
+solvent structure. Liquid calculations require their own experimental test.
+
+**Value per calculation.** Formal [multifidelity allocation](https://kiwi.oden.utexas.edu/papers/multi-fidelity-uncertainty-quantification-peherstorfer-beran-willcox.pdf)
+needs measured costs and useful cross-level relationships. The currently
+bounded screen records its choices alongside energy and diversity baselines.
+Until held-out measurements or larger independent ensembles establish an
+improvement, treat the contact score as a hypothesis. Compare absolute area
+changes as well as normalized fractions. A lost band and a missing minimum
+must remain visible even when the remaining weights sum to one.

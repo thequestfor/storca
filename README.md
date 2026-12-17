@@ -50,9 +50,54 @@ storca predict 'CC(=O)O' --loading-mM 0.001,0.01,0.05
 python benchmarks/association/score.py
 ```
 
-Acetic acid is the bundled association system. Supply a documented two-species
-[model](storca/data/acetic_acid.json) with `--model` for another ideal vapor.
-For other structures, start with `molecule` or `spectrum`.
+Acetic acid has a bundled [model](storca/data/acetic_acid.json). Use `--model`
+for other supplied association data. To test how measurement limits change
+the design, try `storca predict 'CC(=O)O' --area-sd 0.001 --max-area 12`.
+These illustrative limits are in integrated decadic absorbance units (cm⁻¹).
+
+## Start from SMILES alone
+
+**Experimental workflow for ideal vapors.** A plan needs only the Python
+installation. Inspect the monomer and dimer seeds before spending quantum
+time. A reciprocal contact means each fragment donates a hydrogen bond
+according to a geometric test. Only the later checks can establish a minimum.
+
+```sh
+storca predict 'O=CO' --plan --temperature 298,340 --pressure-torr 0.01,0.1,1 --output formic
+```
+
+With working local xTB and ORCA installations, choose **one** command per study.
+The first continues the formic acid plan. The second starts a separate
+acetic acid calculation directly. Each can take up to two native hours,
+using one core, up to 10 xTB optimizations, four ORCA optimizations and four
+analytic frequency jobs. The monitor needs access to child processes, 12 GiB
+free disk initially and 4 GiB available RAM before each job.
+
+```sh
+storca predict 'O=CO' --compute --resume formic
+storca predict 'CC(=O)O' --temperature 298 --pressure-torr 0.1 --compute --output acetic
+```
+
+Keep the run directory in place. Use the same `--compute --resume` command
+after a clean interruption. Failed attempts count. A stale running record,
+changed inputs, changed outputs or a missing ledger block new spending.
+Once the minima are available, replay a new series **without launching jobs**.
+
+```sh
+storca predict 'O=CO' --resume formic --temperature 310 --loading-mM 0.001,0.01
+```
+
+Look under `reports/analysis-*/` for `study.json`, verified XYZs, plots,
+populations and mode-by-mode changes. Add `--assume-width 6 --resolution 0.5`
+for a Gaussian scenario. Widths in cm⁻¹ are assumptions. The default output
+uses integrated sticks. `--band 'O-H stretch'` targets an assigned stretch.
+A new band on replay changes the analysis only.
+
+The automatic path never substitutes the published answers. Missing or
+inadmissible minima mean association remains unresolved. Check the
+[domain and assumptions](LIMITATIONS.md#automatic-association) and
+[validation status](benchmarks/README.md#automatic-association-from-smiles)
+before interpreting an estimate.
 
 ## From a sample to a measurement
 

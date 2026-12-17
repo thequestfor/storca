@@ -194,8 +194,8 @@ def _extract_json_energy(value) -> float | None:
     return None
 
 
-def _parse_xtb_energy(json_path: Path, output_text: str) -> float:
-    if json_path.is_file():
+def _parse_xtb_energy(json_path: Path | None, output_text: str) -> float:
+    if json_path is not None and json_path.is_file():
         try:
             energy = _extract_json_energy(json.loads(json_path.read_text()))
         except (OSError, ValueError, TypeError):

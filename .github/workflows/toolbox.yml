@@ -73,6 +73,9 @@ jobs:
           "$storca" spectrum --help
           "$storca" spectrum --smiles CCO --cpcm water --dry-run
           "$storca" predict 'CC(=O)O' --output acid
+          "$storca" predict 'O=CO' --plan --output gas-plan
+          test -s gas-plan/seeds/D1.xyz && test ! -e gas-plan/ledger.json
+          "$RUNNER_TEMP/storca-venv/bin/python" "$GITHUB_WORKSPACE/benchmarks/association/controls.py"
           test -s acid/association.pdf && test -s acid/acetic_dimer.xyz
           "$storca" infer-association 0.004,1.5 0.0208814,3.3067304 --temperature 298 --relative-bound .05
           "$storca" ir-design "$GITHUB_WORKSPACE/examples/ir-design/manifest.json" --output design.json

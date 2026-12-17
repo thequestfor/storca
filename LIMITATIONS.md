@@ -54,3 +54,29 @@ The product computes vibrational IR. Raman and NMR links from source records are
   from the same scan, clipping, model errors or scanning several candidates
   require new calibration. An unresolved contrast leaves open the possibility
   that a different experiment would work.
+
+## Automatic association
+
+- The computational path assumes a single, connected, neutral, closed-shell
+  nonlinear monomer with 3–24 atoms including H, drawn from H, C, N, O, F,
+  Cl and S. It rejects formal charges, radicals, isotope labels, ambiguous
+  stereochemistry and more than 128 monomer permutations. A singlet SMILES
+  cannot establish the ground state. Avoid electronically unusual molecules.
+- Only ideal vapor 2 M ⇌ D is represented. Verify the vapor phase and
+  equilibrium independently. Numerical limits on the inputs do not establish
+  physical applicability. No higher aggregates, carrier effects, liquids,
+  solution standard states, proton exchange, tautomers or chemical reactions.
+- Geometry checks catch many collisions, fragment losses and reactions.
+  Distances cannot establish bond order or rule out all electronic changes.
+  Geometric symmetry, conformer equivalence and the small candidate budget
+  can bias entropy. Shallow wells can dissociate after zero point effects.
+  A negative electronic binding energy alone establishes neither a stable
+  finite-temperature pair nor a large population.
+- A conditional estimate covers the admitted set only. Missing minima,
+  assignment errors, hindered motions, dispersion and basis errors can
+  dominate. The energy, intensity, entropy and omission scenarios are
+  sensitivity tests. No coverage probability or calibrated interval is known.
+  A successful optimization alone never supplies a population.
+- Planning and recovery tests include deterministic and synthetic inputs.
+  See the [benchmark record](benchmarks/README.md#automatic-association-from-smiles)
+  for actual execution status. No silent fallback to a reference model.

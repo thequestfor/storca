@@ -93,3 +93,71 @@ about 0.529 and 0.479 respectively. This small development set has mixed
 conditions and a shared calibration history. It cannot select a general
 winner or validate widths. Keep old references and their original units
 separate from the pressure experiment.
+
+## Automatic association from SMILES
+
+The [frozen native protocol](association/native-protocol.json) covers acetic
+acid first and formic acid second. No fresh xTB or ORCA result is included
+in this release record. The following are **offline** checks. Reproduce them
+with `python benchmarks/association/controls.py`.
+
+| Molecule | RDKit 2026.09.3 geometry check | Still to test |
+| --- | --- | --- |
+| Acetic acid | Two monomer starts, 198 rigid trials, eight retained pairs including reciprocal contacts | Whether the cyclic minimum survives, K, pressure response, C=O assignments |
+| Formic acid | Two monomer starts, 198 trials and reciprocal contacts from the same algorithm | Transfer to an independent gas measurement |
+| Methanol | One monomer start and directed or other contacts among 36 trials | Soft modes, weak binding and missing oligomers |
+| Ethanol | Two conformer starts, 108 trials, mixed conformer pairs | Changes in conformer weights on association |
+| Ethane | Surface contacts without an inferred hydrogen bond | Binding or unresolved search, never automatic zero population |
+| OH radical, methylammonium, disconnected methanols | Rejected before execution | Outside the physical model |
+
+The recovery test runs a Python fixture with synthetic spring constants, an
+intentional failure, a restart, a second temperature series and a changed
+Hessian. The unbound control suppresses both the dimer frequency job and the
+equilibrium estimate. Separate local replays of previously retained isolated
+methanol and acetaldehyde force fields, using their original quasi-harmonic
+treatment, reproduced printed Gibbs energies within 0.001 kJ/mol. This is a
+numerical check only. Original private data are outside this distribution.
+
+**Allocation test.** With two equal-cost selections from four hypothetical
+dimer wells, the fraction of a synthetic target area covered depends on which
+well is bright. The three rows deliberately use different intensity assignments
+with the same screen. No native speedup or experimental gain follows.
+
+| Bright well | Contact-aware | Energy | Diversity |
+| --- | ---: | ---: | ---: |
+| Double contact | 76.8% | 21.8% | 29.6% |
+| Other contact | 3.8% | 98.4% | 4.7% |
+| Single contact | 5.5% | 7.8% | 96.8% |
+
+**Feasibility test.** For the supplied C=O model at 298 K and 130 mm the
+equal-fractional-precision pair is 0.004 and 1.5 Torr. Under D, its smallest
+and largest areas are 0.000898 and 22.52 cm⁻¹. Assuming independent absolute
+area SD 0.001 cm⁻¹, five SD minimum and 12 cm⁻¹ upper linear limit, neither
+extreme qualifies. The best worst-case C/D score selects 0.1 and 0.3 Torr.
+Under D the weakest area is now 0.406 cm⁻¹ and log sensitivity falls from
+0.359 to 0.103. These are hypothetical measurement limits. Confirm resolution,
+saturation, pressure calibration and correlated errors before choosing a cell.
+
+### Native execution and scoring
+
+For each molecule run the following **once** with working xTB and ORCA.
+Use a separate output directory per molecule. A new directory starts a new
+budget. Never use a new directory to resume.
+
+```sh
+storca predict 'CC(=O)O' --temperature 298,340 --pressure-torr 0.004,0.01,0.03,0.1,0.3,1,1.5 --compute --output gas-acetic
+storca predict 'O=CO' --temperature 298,340 --pressure-torr 0.004,0.01,0.03,0.1,0.3,1,1.5 --compute --output gas-formic
+```
+
+For example, continue the original study using
+`storca predict 'CC(=O)O' --compute --resume gas-acetic`.
+Score the printed study path with
+`python benchmarks/association/score_native.py path/to/study.json`.
+The scorer separately reads reference targets and checks the manifest,
+receipts, artifacts, temperatures, pressures, balance and ensemble calculation.
+Use the strongest 298 K weighted assigned C=O line per species between
+1500 and 2100 cm⁻¹. Withhold assignments if absent or if the runner-up
+has at least 90% of the leading weighted strength. Compare splitting as
+monomer minus dimer. See [measurement sources](association/SOURCES.md).
+Report unselected candidates and unavailable comparisons. Check absolute
+areas with independent data before interpreting any forecast as calibrated.

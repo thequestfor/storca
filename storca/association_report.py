@@ -142,7 +142,8 @@ def _render(report, width, resolution):
 
 
 def write_study(smiles, output, *, model_path=None, temperature=None, path_mm=130.,
-                pressures=None, loadings=None, width=None, resolution=None):
+                pressures=None, loadings=None, width=None, resolution=None,
+                area_sd=None, max_area=None, focus=None):
     started = time.perf_counter()
     model, digest = load_model(smiles, model_path)
     if temperature is None:
@@ -159,6 +160,10 @@ def write_study(smiles, output, *, model_path=None, temperature=None, path_mm=13
             "Intrinsic decadic areas precede the instrument. Shapes, interference and detectability need additional evidence.",
         ], implementation_sha256={f: sha256_file(Path(__file__).with_name(f))
                                    for f in ("association.py", "association_report.py", "ir_quantities.py")})
+    if any(value is not None for value in (area_sd, max_area, focus)):
+        from .gas_decisions import reference_design
+        report["measurement_design"] = reference_design(report,focus,area_sd,max_area)
+        report["implementation_sha256"]["gas_decisions.py"] = sha256_file(Path(__file__).with_name("gas_decisions.py"))
     fit = reference_spread(digest, temperature)
     if fit:
         report["reference_fit_uncertainty"] = fit

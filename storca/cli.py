@@ -98,27 +98,90 @@ def _series(text):
     return None if text is None else [float(item) for item in text.split(",")]
 
 
+def _gas_summary(report):
+    if report["status"] == "planned":
+        return
+    if report["status"] != "conditional_estimate":
+        typer.echo(report.get("reason", "No association estimate available."))
+        raise typer.Exit(1)
+    typer.echo("Conditional on the sampled singlet minima and ideal gas equilibrium.")
+    cost=report["spending"]
+    typer.echo(f'{cost["invocations"]} cumulative jobs, {len(cost["reused_attempts"])} reused, '
+               f'{len(cost["failed_attempts"])} failed · {cost["charged_seconds"]:.1f} native seconds')
+    for r in report["minima"]:
+        binding = f'   electronic binding {r["binding_kJ_mol"]:.2f} kJ/mol' if r["size"] == 2 else ""
+        typer.echo(f'Verified minimum {r["id"]}   {r["motif"]}{binding}')
+    for block in report["series"]:
+        th = block["thermochemistry"]
+        typer.echo(f'{th["temperature_K"]:g} K   ΔG° {th["delta_G_kJ_mol"]:.2f} kJ/mol'
+                   f'   ln K {th["ln_K"]:.3g} (1 atm)')
+        for pt in block["points"]:
+            band = pt["bands"].get(block["focus"],{})
+            frac = band.get("dimer_area_fraction")
+            area = f'{frac:.1%} of {block["focus"]} area' if frac is not None else "band unresolved"
+            typer.echo(f'  {pt["pressure_torr"]:.5g} Torr   {pt["fraction_of_units_paired"]:.1%} of units in dimers   {area}')
+        design = block["design"]
+        if pair := design.get("recommended_pair"):
+            a,b = pair["pressures_torr"]
+            typer.echo(f'Compare {a:g} and {b:g} Torr if resolved. {design["criterion"]}.')
+        elif design["status"] == "no_usable_pair":
+            typer.echo("No usable pair under the stated measurement limits.")
+        if name := block["largest_tested_area_effect"]:
+            effect = block["scenarios"][name]["max_change_in_dimer_area_fraction"]
+            if block["scenarios"][name]["band_lost"]:
+                typer.echo(f'Band assignment lost in scenario {name}.')
+            else:
+                typer.echo(f'Largest tested change in dimer area share {effect:.1%} ({name}).')
+        typer.echo(block["next_calculation"])
+    if report.get("scenario",{}).get("status") == "withheld":
+        typer.echo("Instrument scenario withheld. " + report["scenario"]["reason"])
+    typer.echo("Harmonic sticks. Unseen aggregates, method errors and linewidths remain unresolved.")
+
+
 @app.command()
 def predict(
     smiles: Annotated[str, typer.Argument(help="Monomer SMILES. Acetic acid has a bundled vapor model.")],
     output: Annotated[Optional[Path], typer.Option(help="Directory for the study.")] = None,
-    temperature: Annotated[Optional[float], typer.Option(help="Temperature in K, defaults to model reference.")] = None,
+    temperature: Annotated[Optional[str], typer.Option(help="Temperature in K. Automatic studies also accept a comma-separated series.")] = None,
     pressure_torr: Annotated[Optional[str], typer.Option(help="Comma-separated monomer + dimer pressures in Torr.")] = None,
     loading_mm: Annotated[Optional[str], typer.Option("--loading-mM", help="Monomer equivalents (mmol/L) instead of pressures.")] = None,
-    path_length: Annotated[float, typer.Option(help="Gas-cell path in mm.")] = 130.,
+    path_length: Annotated[Optional[float], typer.Option(help="Gas-cell path in mm (default 130).")] = None,
     assume_width: Annotated[Optional[float], typer.Option(help="Opt in to Gaussian molecular width scenario (FWHM in cm^-1).")] = None,
     resolution: Annotated[Optional[float], typer.Option(help="Gaussian instrument FWHM for that scenario (default 0.5 cm^-1).")] = None,
     model: Annotated[Optional[Path], typer.Option(help="Alternative species, thermochemistry and IR inputs in JSON.")] = None,
+    plan: Annotated[bool, typer.Option("--plan", help="Generate gas association seeds with RDKit only.")] = False,
+    compute: Annotated[bool, typer.Option("--compute", help="Allow bounded xTB and ORCA calculations.")] = False,
+    resume: Annotated[Optional[Path], typer.Option(help="Reuse a plan or run. Needs --compute to launch missing jobs.")] = None,
+    phase: Annotated[str, typer.Option(help="Only ideal gas equilibrium is supported.")] = "gas",
+    band: Annotated[Optional[str], typer.Option(help="Band for area design, e.g. 'C=O stretch' for computation.")] = None,
+    area_sd: Annotated[Optional[float], typer.Option(help="Independent integrated absorbance SD in cm^-1.")] = None,
+    max_area: Annotated[Optional[float], typer.Option(help="Largest usable resolved area in cm^-1.")] = None,
 ) -> None:
-    """Predict association and selected IR bands across an ideal vapor series."""
-    from .association_report import write_study
+    """Predict association and IR bands in a vapor from a model or from SMILES."""
     try:
+        if phase != "gas":
+            raise ValueError("Unsupported phase. Gas equilibrium cannot predict liquid or solution populations.")
+        if plan or compute or resume is not None:
+            if model is not None or (plan and (compute or resume is not None)) or (output and resume):
+                raise ValueError("Use --plan, --compute, or --resume [--compute]. Omit --model and use --output only for new runs.")
+            from .gas_workflow import run_study
+            report, _ = run_study(smiles, resume or output or create_run_directory(Path("runs"),"gas"),
+                compute=compute, resume=resume is not None, temperatures=_series(temperature),
+                pressures=_series(pressure_torr),loadings=_series(loading_mm),path_mm=path_length,
+                width=assume_width,resolution=resolution,area_sd=area_sd,max_area=max_area,focus=band,
+                progress=typer.echo)
+            _gas_summary(report)
+            return
+        from .association_report import write_study
         directory = output or create_run_directory(Path("runs"), "association")
+        path_length = 130. if path_length is None else path_length
         report, seconds = write_study(
-            smiles, directory, model_path=model, temperature=temperature, path_mm=path_length,
-            pressures=_series(pressure_torr), loadings=_series(loading_mm), width=assume_width, resolution=resolution)
-    except (AttributeError, KeyError, OSError, TypeError, ValueError, ArithmeticError) as error:
+            smiles, directory, model_path=model, temperature=float(temperature) if temperature is not None else None,
+            path_mm=path_length, pressures=_series(pressure_torr), loadings=_series(loading_mm),
+            width=assume_width, resolution=resolution, area_sd=area_sd, max_area=max_area, focus=band)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, ArithmeticError, RuntimeError) as error:
         raise typer.BadParameter(str(error)) from error
+    typer.echo("Supplied association model · zero native calculations")
     typer.echo(f"{report['model']['name']} vapor   {report['temperature_K']:g} K   {path_length:g} mm")
     typer.echo("Fraction of monomer units in dimers     C = reference thermodynamics   D = theory")
     label = "Pressure, Torr" if report["control"] == "species_pressure_torr" else "Loading, mM"
@@ -135,6 +198,12 @@ def predict(
         bound = design["recommended_pair"]["C_D_fractional_error_threshold_per_ratio"]
         typer.echo(f"Separating C and D point predictions requires <{bound:.2%} error per area ratio.")
         typer.echo("This precision target excludes uncertainty in the models and pressures.")
+    if design := report.get("measurement_design"):
+        if pair := design["recommended_pair"]:
+            a,b = pair["pressures_torr"]
+            typer.echo(f'With your area limits for {design["band"]}, compare {a:g} and {b:g} Torr if resolved.')
+        else:
+            typer.echo("No usable pair under both models and the supplied limits.")
     if "reference_fit_uncertainty" in report:
         typer.echo(f"NMR fit uncertainty in ln K (C only): {report['reference_fit_uncertainty']['sd_log_K']:.3f} SD.")
         if report["reference_fit_uncertainty"].get("theory_inside_fit_sensitivity"):

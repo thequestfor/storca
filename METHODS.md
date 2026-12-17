@@ -8,7 +8,7 @@ Reaction cards match explicitly reviewed functional-group roles to a published e
 
 ## Ideal vapor association
 
-`predict` resolves the monomer's canonical isomeric identity against a
+With supplied parameters, `predict` resolves the monomer's canonical isomeric identity against a
 [versioned model](storca/data/acetic_acid.json). This file also serves as
 the template for other two-species studies. Supply documented reference
 and theoretical formation enthalpies (kcal/mol of dimer), entropies
@@ -41,6 +41,100 @@ error bounds propagate through the ratio and then the monotone inverse.
 For the bundled C fit propagate var(H) + T² var(S) − 2T cov(H,S) into
 ln K. Vary the **same** ln K across pressures. No uncertainty is assigned
 to D by this calculation.
+
+## Automatic gas association
+
+The separate computational path has four stages. [Physical choices and
+references](docs/physics.md#association-from-structure) explain the assumptions.
+
+1. [Search](storca/gas_search.py) canonicalizes one stereospecified molecular graph.
+   Fixed-seed ETKDGv3 generates at most 24 embeddings including donor torsion
+   alternatives. MMFF94 or UFF ranks conformers. Two distinct conformers
+   may seed a round-robin search over self and mixed conformer pairs.
+   Direct donor–acceptor targeting, reciprocal contacts with free twist,
+   Gasteiger dipole orientations and random van der Waals approaches give up
+   to 512 trials. Orientations use molecular vectors. No acid-specific
+   coordinates enter this process. The screen retains at most eight pairs.
+   Trial counts supply no statistical weights.
+2. [Native checks](storca/gas_native.py) use unrestrained GFN2-xTB, then
+   r²SCAN-3c TightSCF TightOpt and a separate analytic Freq at the same level.
+   Graph distances must be 0.70–1.26 times summed covalent radii for bonds
+   and at least 1.18 for nonbonds. The closest intermolecular van der Waals
+   ratio must be 0.48–1.18. Hydrogen-bond labels need H···A < 2.5 Å and
+   D–H···A > about 135°. Check stereochemistry, all explicit atom permutations
+   and identical-fragment exchange with proper rotations. Duplicate RMSD
+   thresholds are 0.24 Å for dimer starts and 0.12 Å for optimized structures.
+   Reject ambiguous proper rotation counts across 0.01, 0.025 and 0.05 Å.
+   Require negative dimer electronic energy relative to two copies of the
+   lowest admitted monomer. This comparison includes monomer deformation.
+3. Check convergence, method echo, geometry, state and normal termination.
+   Require a full Cartesian Hessian, six projected zeros, positive internal
+   modes, unscaled frequencies, a complete IR table and an independent
+   mass-weighted Hessian and dipole replay. Use the same tolerances as isotope
+   replay, plus squared overlap ≥0.99 within each 0.2 cm⁻¹ frequency neighborhood.
+   The original frequency job uses the first temperature and 1 atm,
+   QuasiRRHO disabled and an explicit 0 cm⁻¹ cutoff. Require independent H,
+   G and zero point energy to agree with ORCA within 0.05 kJ/mol at its
+   printed symmetry number. Recompute with the accepted geometric symmetry.
+4. [Thermodynamics](storca/gas_thermo.py) evaluates each temperature from the
+   same unscaled modes, masses and rotational moments. Use molecular partition
+   functions at volume kT/p° for translation and the nonlinear classical
+   rigid rotor divided by the proper rotation count. Add zero point energy,
+   thermal oscillator energy and 4RT for translation including pV and rotation.
+   Subtract T times translational, rotational and vibrational entropies.
+   Electronic degeneracy is one. Native totals are checks only. An optional
+   library-level electronic energy substitution must cover the full set.
+   Within each stoichiometry compute G° = −RT ln Σᵢ gᵢ exp(−Gᵢ°/RT) by
+   subtracting the largest log weight. Each explicitly unique geometry gets
+   gᵢ = 1. Fragment exchange is already accounted for in the graph and
+   rotational treatment. No additional 1/2 factor is applied. Use
+   ΔG° = G°D − 2G°M and solve mass action above in log space with a 10⁻⁹
+   conservation tolerance and an analytical check where representable.
+
+[Observation](storca/gas_study.py) weights each IR line by the concentration
+of that conformer in mol/L. Dimer intensities are per mole of **whole
+complexes**. The per-monomer plotting convention of selected cluster workflows
+does not apply. Internal-coordinate fingerprints label modes heuristically when
+a component contributes at least 20%. For dimer modes, align each fragment to
+the closest admitted monomer under graph permutations. Report mass-weighted
+squared overlaps, with many dimer modes allowed to correspond to one parent.
+Withhold individual shifts for ambiguous character, near degeneracy, best
+squared overlap below 0.2 or fragment RMSD above 0.3 Å. Low total internal
+projection (<0.2) flags predominantly intermolecular motion. Neither these
+labels nor the plots establish experimental resolution. Signed line changes
+are relative to the first condition including column changes. Optional
+Gaussian profiles pass through the existing transmission operator before
+taking logarithms. Use the stick table for full areas near zero wavenumber.
+
+[Allocation](storca/gas_decisions.py) first keeps the lowest screen energy.
+Reserve a different interaction motif for the second slot if possible.
+Within this choice, for energy gap E in kJ/mol, score
+(1 + relevant contacts) × [0.75 exp(−max(E−5,0)/RT) + 0.25 exp(−E/RT)].
+Use consistent energy units and the original first temperature. A requested
+donor stretch counts the corresponding donors, a carbonyl request uses oxygen
+acceptors as a proxy, other named bands have no contact bonus. Ties prefer a
+new parent pair. Compare equal-cost alternatives within each stoichiometry.
+This is a screening heuristic. The weights do not represent probabilities.
+Leave-one-out area changes per refinement core-hour describe influence only.
+
+**Measurement choice.** For a pressure pair and resolved M and D areas
+A₁…A₄, independent absolute errors with common SD s give a first-order SD of
+the log ratio change equal to √Σ(s/Aᵢ)². Divide the log K sensitivity above by
+this SD. Reject any area below 5s or above the specified linear range.
+With supplied thermochemical models use the smaller score from C and D.
+A single computed ensemble gives a local design at each temperature. Path
+length affects absolute area. Without noise use equal fractional precision.
+Unknown widths, overlap, correlated baselines and detector saturation need
+separate checks. This calculation makes no nonlinear nuisance or power claim.
+
+[Recovery](storca/gas_workflow.py) fixes the initial plan and budget by hash.
+Each job has a separate attempt directory and process receipt including
+executable, deck, output and product hashes. Replay validates original files
+and rereads the physical evidence. Analysis changes write separate reports.
+A reported interruption can be retried within the original caps. A forcibly
+killed owner with an outstanding reservation requires inspection before any
+further work. Jobs are serial within a locked campaign. Keep separate studies
+serial on memory-limited machines.
 
 ## Perturbations and experiment design
 

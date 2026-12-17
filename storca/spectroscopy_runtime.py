@@ -149,7 +149,9 @@ class SpectroscopyRuntime:
             raise RuntimeError("Campaign budget exhausted or unresolved process attempt")
 
     def run(self, command: list[str], *, cwd: Path, output: Path, kind: str,
-            ncores: int, input_files: list[Path], stdin_file: Path | None = None) -> dict:
+            ncores: int, input_files: list[Path], stdin_file: Path | None = None,
+            sidecars: tuple[Path, ...] = (), available_before: int = 0,
+            available_during: int = 0, max_swap_growth: int = 0) -> dict:
         """Run a process group with watchdogs; return an auditable process receipt.
 
         No cache inference is made here. Callers must verify their scientific
@@ -192,10 +194,17 @@ class SpectroscopyRuntime:
                 raise RuntimeError("Spectroscopy campaign budget exhausted")
             if shutil.disk_usage(cwd).free < self.budget.minimum_free_bytes:
                 raise RuntimeError("Campaign minimum disk space reached")
+            if available_before and psutil.virtual_memory().available < available_before:
+                raise RuntimeError("Insufficient available memory before launch")
+            initial_swap = psutil.swap_memory().used if max_swap_growth else 0
             attempt = {"number": len(attempts) + 1, "kind": kind, "command": command,
                        "cwd": str(cwd), "output": str(output), "input_hashes": sources,
                        "ncores": ncores, "timeout_seconds": timeout, "status": "running",
                        "started_epoch": time.time(), "pid": None, "owner_pid": os.getpid()}
+            if available_before or available_during or max_swap_growth:
+                attempt["memory_guards"] = dict(available_before=available_before,
+                    available_during=available_during, max_swap_growth=max_swap_growth,
+                    initial_swap_bytes=initial_swap)
             attempts.append(attempt)
             self._write(state)
             started, proc, failure = time.monotonic(), None, None
@@ -241,6 +250,11 @@ class SpectroscopyRuntime:
                             # Re-observe the same live Popen handle; do not
                             # terminate/restart on a transient inspection race.
                             continue
+                        attempt["peak_sampled_rss"] = max(attempt.get("peak_sampled_rss", 0), memory)
+                        if available_during and psutil.virtual_memory().available < available_during:
+                            raise RuntimeError("Available system memory below reserve")
+                        if max_swap_growth and psutil.swap_memory().used - initial_swap > max_swap_growth:
+                            raise RuntimeError("System swap growth limit exceeded")
                         if memory > self.budget.maximum_memory_bytes:
                             raise RuntimeError("Campaign process-tree memory limit exceeded")
                         time.sleep(min(0.1, max(0.001, timeout - elapsed)))
@@ -266,6 +280,8 @@ class SpectroscopyRuntime:
                                error=failure, finished_epoch=time.time(),
                                elapsed_seconds=time.monotonic() - started)
                 attempt["allocated_core_seconds"] = attempt["elapsed_seconds"] * ncores
+                if sidecars:
+                    attempt["sidecar_hashes"] = {str(p.resolve()): _sha(p) for p in sidecars if p.is_file()}
                 if output.is_file():
                     attempt["output_sha256"] = _sha(output)
                 self._write(state)

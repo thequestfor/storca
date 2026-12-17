@@ -108,3 +108,15 @@ The [secondary protocol](linearity-protocol.json) uses ratios within this
 single panel. The common path and logarithm convention cancel. The check
 cannot establish absolute intensities, molecular populations or the
 accuracy of a predicted pressure-dependent spectrum.
+
+## Formic acid transfer check
+
+An [independent infrared study](https://pubmed.ncbi.nlm.nih.gov/17411127/)
+reports eleven spectra at 296.0(5) K, 14.28(25)–314.0(24) Pa and path
+19.7(2) cm. Its reported dissociation quantity pM²/pD is 361(45) Pa.
+Keep the reported uncertainties as printed without inferring a confidence
+level. The comparison uses dimensionless formation K° = 101325/361 at 1 atm.
+The scoring addendum reweights the frozen minima at 296 K offline, separately
+from the native 298 and 340 K study. No new force fields are calculated.
+The published summary alone cannot test detailed absolute line intensities
+or establish a matched experimental pressure series at the model path.

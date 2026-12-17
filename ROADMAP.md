@@ -24,6 +24,7 @@ pressure experiment.
 | Clusters and transfer | Eligible liquid `spectrum` runs use small hydrogen-bonded clusters, restrained xTB sampling, mode-based selection, adaptive acquisition and frequency-transfer checks | Conditional sampling and chemical domain. No equilibrium liquid claim |
 | Mode identity and convergence | Internal coordinates for equal-size systems, local X–H matching across sizes, overlap, center, width and new-class checks. Numerical tests | Mixed and degenerate modes, fingerprint transfer, convergence across independent ensembles |
 | Bulk sampling and embedding | Research modules for GROMACS, shell extraction, point charges and local finite differences. Native methanol diagnostics. Separate from routine prediction | Temperature and sampling checks failed. No admissible bulk weights |
+| Automatic vapor association | `predict --plan`, `--compute` and `--resume`. RDKit poses, synthetic process recovery, thermodynamic checks and conditional IR products | Native end-to-end test and transfer remain open. [Plan and controls](benchmarks/README.md#automatic-association-from-smiles) |
 | Vapor populations and absorption | `predict` and `infer-association`, conservation and inverse checks, published thermochemical and harmonic inputs, retrospective IR comparison | Experimental pressure response, other species and absolute areas remain unverified |
 | Solvent and mass perturbations | `spectrum --cpcm` plan and input tests. `isotope` analytic check and retained native parent replay | Fresh solvent runs, matched standards, isotope-dependent populations and anharmonicity |
 | Physical optics | `ir-render`, gas `spectrum` and pressure scenarios. Area conservation, transmission, Fresnel and saturation controls. Retained gas data replay | Absolute molecular response, actual instrument line spread and independent optical standards |
@@ -52,20 +53,27 @@ pressure experiment.
 
 ## Next scientific decisions, in order
 
-1. **Test the pressure law.** Obtain the replicated, unsaturated carbonyl series
+1. **Test the frozen SMILES prediction.** Execute the [paired gas protocol](benchmarks/association/native-protocol.json)
+   within one serial allocation. Preserve spending and unsuccessful evidence.
+   Check reciprocal contacts after optimization, projected modes, Gibbs
+   energy closure, pressure and loading conservation and mode assignments.
+   Score acetic acid separately from formic acid without fitting. Keep
+   missing or ambiguous results unresolved. Only then decide whether to
+   expand the search to gas methanol and ethanol.
+2. **Test the pressure law.** Obtain the replicated, unsaturated carbonyl series
    described in the [benchmark](benchmarks/README.md#what-measurement-would-matter).
    Verify the dynamic range before selecting pressures. Predict an interior
    ratio blind and compare to fixed composition at the same measurement
    budget. Require improvement beyond repeatability and consistent K across
    bands. Investigate residuals before changing the quantum method.
-2. **Check transfer to a new perturbation.** Freeze a second temperature
+3. **Check transfer to a new perturbation.** Freeze a second temperature
    and a second associating compound before accessing targets. Track relative
    errors, absolute areas, unresolved fraction and acquisition time.
    Demonstrate that comparing changes improves over predicting absolute
    positions alone. Verify the gas-cell decision on separately measured
    blanks and standards at several host concentrations. Check empirical
    false alarms and power against the declared model.
-3. **Spend quantum work where it affects the result.** A common intensity
+4. **Spend quantum work where it affects the result.** A common intensity
    factor cancels in the inverse. For that observable, prioritize the test
    of its constancy. For absolute absorption, rank uncertain responses by
    propagated impact on the requested area or centroid per core-hour.
@@ -73,13 +81,13 @@ pressure experiment.
    Keep an exploration allocation for unsampled classes. Require improvement
    on held-out compounds and report failed work, wall time and abstention.
    Stop when further precision cannot change the measurement decision.
-4. **Admit a liquid ensemble before predicting a liquid width.** Check
+5. **Admit a liquid ensemble before predicting a liquid width.** Check
    independent temperatures, density, hydrogen-bond distributions, trajectory
    continuity and block stability under the frozen methanol protocol.
    Separately test shell radius, point-charge effects, stationarity and
    transfer on excluded environments. Reject any apparent advantage lost
    across independent seeds. Keep direct local DFT diagnostic until then.
-5. **Test the origins of band shape.** Compare a static mixture with a
+6. **Test the origins of band shape.** Compare a static mixture with a
    time-ordered frequency and dipole response using identical sampling and
    optics. Test resonances and anharmonic intensities on tractable molecules
    first. Require changes in width, asymmetry and integrated absorption to
