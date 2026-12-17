@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "purpose": "Prospective execution rules for a retrospective test. No fitting to experimental targets.",
+  "systems": [
+    {"smiles":"CC(=O)O","role":"first association benchmark"},
+    {"smiles":"O=CO","role":"transfer without a model file"}
+  ],
+  "offline_controls": ["CO", "CCO", "CC", "[OH]", "C[NH3+]", "CO.CO"],
+  "conditions": {"temperature_K":[298,340],"pressure_torr":[0.004,0.01,0.03,0.1,0.3,1,1.5],"path_mm":130,"standard_Pa":101325},
+  "search_per_system": {
+    "seed": 417, "rdkit_monomer_embeddings": 24, "monomers": 2,
+    "raw_dimer_trials": 512, "xtb_dimers": 8,
+    "DFT_monomers": 2, "DFT_dimers": 2
+  },
+  "method": {
+    "sampling": "ETKDGv3, force field screening, directed, reciprocal and general contacts",
+    "screen": "unrestrained GFN2-xTB normal optimization",
+    "minimum": "restricted r2SCAN-3c TightSCF TightOpt, no constraints",
+    "response": "r2SCAN-3c TightSCF Freq analytic, unscaled",
+    "thermo": "Ideal gas nonlinear single-state RRHO, mass and geometry from Hessian, proper rotations, one entry per distinguishable minimum. Compare low-mode entropy with quasi-RRHO at 100 cm-1.",
+    "binding": "Compare dimer electronic energy to twice lowest monomer, require negative for paired ensemble.",
+    "limits": "Bounded candidate sets. No implied completeness, kinetic or liquid result. No GOAT, SP or new profiles in this allocation."
+  },
+  "caps": {
+    "per_system": {"xtb":10,"opt":4,"freq":4},
+    "maximum_invocations":36, "one_job_at_a_time":true,"cores":1,"maxcore_MB":1500,
+    "max_process_RSS_GiB":4,"min_available_before_GiB":4,"min_available_during_GiB":1.5,
+    "max_swap_growth_per_job_GiB":0.5, "initial_disk_GiB":12,"minimum_disk_GiB":8,
+    "seconds_per_invocation":3600, "total_native_wall_seconds":14400,
+    "accounting": "Sum both systems, including failures. No refunds. Stop on resource limit. Validate completed output before reuse. Do not retry unresolved live work."
+  },
+  "acceptance": [
+    "Fresh plan from SMILES. No reference coordinates, thermochemistry or line data as prediction inputs.",
+    "Require matching chemical graph and state, two intact contacting fragments for dimers, converged unrestrained optimizations and normal termination. Reject nonpositive internal modes, incomplete or inconsistent Hessian and IR records.",
+    "Count reciprocal hydrogen-bond contacts on optimized structures. Report whether the cyclic motif survived.",
+    "Close mass action and mass balance to 1e-9 relative on the study grid. Preserve partially sampled and failed states.",
+    "Score the acetic acid K at the reference pressure standard using signed log error and absolute Gibbs energy error at 298 K. Compare strongest carbonyl stretching assignments by internal character within 1500–2100 cm-1 to assigned frequencies, signed individual and splitting errors. Withhold ambiguous assignments.",
+    "Score transfer targets only where matching measurements exist. Report sensitivity to soft modes, candidates omitted, resource use and measurement limits. No experimental accuracy threshold inferred from software tests."
+  ]
+}

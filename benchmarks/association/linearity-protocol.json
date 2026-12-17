@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "role": "Supplementary retrospective pressure-independent response check for the monomer only",
+  "source": "https://doi.org/10.5194/acp-20-13541-2020",
+  "selection": "All digitizable points of the 3583 cm^-1 monomer S1 series at one path. Exclude ambiguous dimer path.",
+  "score": "Normalize area and reported monomer number density separately by their values at maximum density. Exclude this anchor from the dimensionless RMSE and maximum absolute difference over the remaining points. Predict relative area by the density ratio (constant strength and path). No fitted intercept, rejection, or optimization.",
+  "scope": "Errors include digitization and experimental scatter. Densities use a literature equilibrium model. This cannot validate populations, absolute strength, line shape, or DFT."
+}

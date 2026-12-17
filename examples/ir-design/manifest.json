@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "mixture_model": "additive_trace_gas_absorption",
+  "condition": {
+    "phase": "gas",
+    "temperature_K": 298.15,
+    "pressure_bar": 1.0,
+    "carrier": "N2",
+    "target_total_concentration_mol_L": 4e-05
+  },
+  "host": {
+    "name": "Synthetic host",
+    "condition": {
+      "phase": "gas",
+      "temperature_K": 298.15,
+      "pressure_bar": 1.0,
+      "carrier": "N2",
+      "analyte_concentration_mol_L": 4e-05
+    },
+    "spectrum": {
+      "path": "synthetic.csv",
+      "sha256": "8282f0a9f91e0bc8cddd8cfc970c81a4961578de4d8ad9912e6e1d003ec93a87",
+      "wavenumber_column": "wavenumber",
+      "value_column": "host",
+      "quantity": "napierian_absorption_coefficient_cm-1",
+      "processing": "intrinsic_or_deconvolved"
+    },
+    "provenance": "Synthetic Gaussian test functions defined in the example README"
+  },
+  "impurity": {
+    "name": "Synthetic impurity",
+    "condition": {
+      "phase": "gas",
+      "temperature_K": 298.15,
+      "pressure_bar": 1.0,
+      "carrier": "N2",
+      "analyte_concentration_mol_L": 4e-05
+    },
+    "spectrum": {
+      "path": "synthetic.csv",
+      "sha256": "8282f0a9f91e0bc8cddd8cfc970c81a4961578de4d8ad9912e6e1d003ec93a87",
+      "wavenumber_column": "wavenumber",
+      "value_column": "impurity",
+      "quantity": "napierian_absorption_coefficient_cm-1",
+      "processing": "intrinsic_or_deconvolved"
+    },
+    "provenance": "Synthetic Gaussian test functions defined in the example README"
+  },
+  "target_fraction": 0.01,
+  "candidate_fractions": [
+    0.001,
+    0.002,
+    0.005,
+    0.02,
+    0.05
+  ],
+  "decision": {
+    "false_alarm_probability": 0.05,
+    "minimum_detection_power": 0.9
+  },
+  "setups": [
+    {
+      "name": "Short",
+      "path_length_mm": 1,
+      "gaussian_fwhm_cm_1": 4.0,
+      "minimum_transmission": 0.02,
+      "noise": {
+        "transmission_sd": 0.002,
+        "correlation_length_cm_1": 3.0,
+        "role": "planning_assumption",
+        "source": "Synthetic design comparison with equal noise across cells"
+      }
+    },
+    {
+      "name": "Medium",
+      "path_length_mm": 10,
+      "gaussian_fwhm_cm_1": 4.0,
+      "minimum_transmission": 0.02,
+      "noise": {
+        "transmission_sd": 0.002,
+        "correlation_length_cm_1": 3.0,
+        "role": "planning_assumption",
+        "source": "Synthetic design comparison with equal noise across cells"
+      }
+    },
+    {
+      "name": "Long",
+      "path_length_mm": 20,
+      "gaussian_fwhm_cm_1": 4.0,
+      "minimum_transmission": 0.02,
+      "noise": {
+        "transmission_sd": 0.002,
+        "correlation_length_cm_1": 3.0,
+        "role": "planning_assumption",
+        "source": "Synthetic design comparison with equal noise across cells"
+      }
+    }
+  ]
+}

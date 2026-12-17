@@ -1,0 +1,28 @@
+{
+  "role": "synthetic",
+  "condition": {
+    "phase": "solution",
+    "solvent": "Solvent B",
+    "concentration_mol_L": 0.01,
+    "composition": {
+      "model solute": 1.0
+    },
+    "temperature_K": 298.15,
+    "pressure_bar": 1.0,
+    "measurement": {
+      "geometry": "transmission",
+      "path_length_mm": 0.1,
+      "resolution_cm_1": 2.0,
+      "apodization": "gaussian"
+    }
+  },
+  "spectrum": {
+    "path": "after.csv",
+    "sha256": "93c4811b8b5aa37974a45d1f0aa38f6d18c6a2cb3da4c05c18b5df7fae1cc48a",
+    "quantity": "absorbance",
+    "wavenumber_column": "wavenumber_cm-1",
+    "value_column": "absorbance",
+    "intensity_basis": "absolute",
+    "provenance": "Synthetic Gaussian demonstration with illustrative solvent labels."
+  }
+}
