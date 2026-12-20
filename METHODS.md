@@ -68,6 +68,10 @@ references](docs/physics.md#association-from-structure) explain the assumptions.
    Require negative dimer electronic energy relative to two copies of the
    lowest admitted monomer. This comparison includes monomer deformation.
 3. Check convergence, method echo, geometry, state and normal termination.
+   Compare every echoed input line, accounting for ORCA's terminal marker.
+   Compare Hessian and optimization coordinates after one translation and
+   proper rotation of the whole system, with at most 0.00002 Å displacement
+   per atom. Preserve atom order and relative fragment arrangement.
    Require a full Cartesian Hessian, six projected zeros, positive internal
    modes, unscaled frequencies, a complete IR table and an independent
    mass-weighted Hessian and dipole replay. Use the same tolerances as isotope
@@ -90,6 +94,18 @@ references](docs/physics.md#association-from-structure) explain the assumptions.
    rotational treatment. No additional 1/2 factor is applied. Use
    ΔG° = G°D − 2G°M and solve mass action above in log space with a 10⁻⁹
    conservation tolerance and an analytical check where representable.
+
+**Mirror coverage.** For structures with no specified stereochemistry or
+preassigned multiplicity of wells, invert the entire assembly and compare it
+against all admitted minima of the same composition under proper rotations
+and graph permutations, including fragment exchange. A unique match within
+0.01 Å is covered. Multiple matches or a nearest match between 0.01 and
+0.12 Å remain ambiguous. When no match exists within 0.12 Å, a separate
+sensitivity calculation represents a second well at the same energy and
+ordinary IR strength for each unmatched image, simultaneously for both
+species. It reports changes in ln K, conformer weights, pairing and band area.
+The original explicit-minimum count and rotational symmetry remain fixed.
+This diagnostic cannot establish a barrier between configurations.
 
 [Observation](storca/gas_study.py) weights each IR line by the concentration
 of that conformer in mol/L. Dimer intensities are per mole of **whole

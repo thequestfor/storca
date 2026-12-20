@@ -118,6 +118,16 @@ methanol and acetaldehyde force fields, using their original quasi-harmonic
 treatment, reproduced printed Gibbs energies within 0.001 kJ/mol. This is a
 numerical check only. Original private data are outside this distribution.
 
+**Ethanol control.** [Rotational spectroscopy work on ethanol](https://www.sciencedirect.com/science/article/abs/pii/S0022285217300735)
+describes trans and two mirror-related gauche configurations of its monomer.
+The offline seed screen found a trans start and one unmatched gauche start.
+The control checks a reflected partner explicitly and guards against counting
+it twice. For intuition, if the two sampled wells had equal Gibbs energies,
+the gauche fraction would change from 1/2 to 2/3 with the extra mirror well.
+Holding the dimer partition sum fixed would multiply K by (2/3)². The actual
+dimer set can also be incomplete. The mirror scenario leaves the frozen
+prediction unchanged.
+
 **Allocation test.** With two equal-cost selections from four hypothetical
 dimer wells, the fraction of a synthetic target area covered depends on which
 well is bright. The three rows deliberately use different intensity assignments

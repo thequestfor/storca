@@ -23,7 +23,7 @@ from .gas_native import (
     match_fragments,
 )
 from .gas_search import _maps, _motions, duplicate, identity, plan
-from .gas_study import series
+from .gas_study import mirror_coverage, series
 from .gas_thermo import EH
 from .ir_contracts import sha256_file
 from .ir_render import _write_artifacts
@@ -214,6 +214,7 @@ def _minima(jobs, search, native_t, report, focus):
                 reason=f"No admissible {label} minimum. Association remains unresolved.",
             )
             return
+    report["mirror_coverage"] = mirror_coverage(mol, accepted)
     match_fragments(mol, accepted)
     report["status"] = "minima_verified"
 
@@ -322,6 +323,7 @@ def run_study(smiles, directory, *, compute=False, resume=False, progress=print,
                     settings["temperatures"],
                     settings["pressures"] or settings["loadings"],
                     by_loading=settings["loadings"] is not None,
+                    mirrors=report["mirror_coverage"],
                     **{k: settings[k] for k in ("path_mm", "area_sd", "max_area", "focus")},
                 )
                 products(report, folder)

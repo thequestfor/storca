@@ -115,6 +115,9 @@ def _gas_summary(report):
         th = block["thermochemistry"]
         typer.echo(f'{th["temperature_K"]:g} K   ΔG° {th["delta_G_kJ_mol"]:.2f} kJ/mol'
                    f'   ln K {th["ln_K"]:.3g} (1 atm)')
+        if images := block["scenarios"].get("distinct_mirror_wells"):
+            typer.echo(f'Unmatched mirror geometries for {", ".join(images["doubled_ids"])}. '
+                       f'Counting each as a distinct well changes ln K by {images["delta_ln_K"]:+.3f}.')
         for pt in block["points"]:
             band = pt["bands"].get(block["focus"],{})
             frac = band.get("dimer_area_fraction")

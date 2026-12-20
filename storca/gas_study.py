@@ -4,9 +4,54 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+from rdkit import Chem
+
 from .gas_decisions import pressure_design
+from .gas_search import _maps, _motions, fit_errors
 from .gas_thermo import ensemble, population
 from .ir_quantities import LN_10, strength_density_to_absorption_coefficient
+
+
+def mirror_coverage(mol, rows):
+    """Check distinct wells for an unrepresented mirror in an achiral gas.
+
+    Inversion followed by a proper rotation spans all improper rotations.
+    Reflect the *whole* pair. Reflecting its fragments independently would
+    invent other arrangements with unknown energies and dipole responses.
+    """
+    if Chem.FindPotentialStereo(mol) or any(r.get("degeneracy", 1) != 1 for r in rows):
+        return {"status": "excluded_stereochemistry_or_explicit_weights", "unmatched": []}
+    maps = _maps(mol)
+    matches, unmatched, ambiguous = {}, [], []
+    for size in (1, 2):
+        group = [r for r in rows if r["size"] == size]
+        if not group:
+            continue
+        motions = _motions(maps, size)
+        for row in group:
+            mirror = -np.asarray(row["xyz"])
+            # Allow a generous tolerance for declaring an image already covered,
+            # but require a tight match to resolve its identity.
+            near = {}
+            for other in group:
+                errors = fit_errors(mirror, other["xyz"], motions, 0.12)
+                if errors.size and errors.min() <= 0.12:
+                    near[other["id"]] = float(errors.min())
+            key = row["id"]
+            if not near:
+                unmatched.append(key)
+            elif len(near) != 1 or min(near.values()) > 0.01:
+                ambiguous.append(key)
+            else:
+                matches[key] = next(iter(near))
+    return {
+        "status": "geometric_screen",
+        "matches": matches,
+        "unmatched": unmatched,
+        "ambiguous": ambiguous,
+        "limits": "An absent image can be a separate well or an unresolved large-amplitude motion.",
+    }
 
 
 def _response(rows, thermo, value, path_mm, by_loading, *, shift=0.0, intensity_factor=1.0):
@@ -50,6 +95,7 @@ def series(
     area_sd=None,
     max_area=None,
     focus=None,
+    mirrors=None,
 ):
     """Use explicit, named stress tests instead of treating model spread as a confidence interval."""
     if not rows or not 0 < path_mm < math.inf:
@@ -95,6 +141,18 @@ def series(
             }
 
         add("soft_entropy_100_cm_1", rows, ensemble(rows, t, soft_cm=100.0))
+        if mirrors and mirrors["unmatched"]:
+            # One simultaneous stress test. Keep the frozen one-entry-per-well
+            # baseline and the native minimum list unchanged.
+            extra = [dict(r, degeneracy=2) if r["id"] in mirrors["unmatched"] else r for r in rows]
+            model = ensemble(extra, t)
+            add("distinct_mirror_wells", extra, model)
+            scenarios["distinct_mirror_wells"].update(
+                doubled_ids=mirrors["unmatched"],
+                within_species=model["within_species"],
+                delta_ln_K=model["ln_K"] - main["ln_K"],
+            )
+
         for dg in [-5.0, 5.0]:
             add(f"dG_shift_{dg:+g}_kJ_mol", rows, main, shift=dg)
         for factor in [0.5, 2.0]:
@@ -148,6 +206,8 @@ def series(
 def _next(largest):
     if largest is None:
         return "Confirm a common assigned band and search additional contact classes."
+    if largest == "distinct_mirror_wells":
+        return "Check torsional barriers and the missing mirror configurations before interpreting populations."
     if largest.startswith("soft"):
         return "Check low modes with torsional scans or a hindered rotor calculation."
     if largest.startswith("omit"):

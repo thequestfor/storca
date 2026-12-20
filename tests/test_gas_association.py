@@ -21,7 +21,7 @@ from storca.gas_search import (
     symmetry,
     validate,
 )
-from storca.gas_study import series
+from storca.gas_study import mirror_coverage, series
 from storca.gas_thermo import EH, P0, ensemble, population, rrho
 
 
@@ -115,6 +115,37 @@ def _minima():
             )
         )
     return rows
+
+
+def test_reflection_is_a_sensitivity_only_and_never_counts_exchange_twice():
+    # Ethanol's two gauche wells reflect into one another. The trans well
+    # maps to itself. No fixed convention for the sign of the sampled torsion.
+    mol = identity("CCO")[1]
+    rows = [r for r in plan("CCO")["candidates"] if r["size"] == 1]
+    audit = mirror_coverage(mol, rows)
+    assert len(audit["unmatched"]) == len(audit["matches"]) == 1
+    (key,) = audit["unmatched"]
+    gauche = next(r for r in rows if r["id"] == key)
+    image = dict(gauche, id="reflected", xyz=-np.array(gauche["xyz"]))
+    complete = mirror_coverage(mol, [*rows, image])
+    assert not complete["unmatched"] and complete["matches"][key] == "reflected"
+    assert not mirror_coverage(identity("C[C@H](O)Cl")[1], rows)["unmatched"]
+
+    # The reflection of an achiral dimer can include exchanging monomers.
+    water = np.array([[0, 0, 0], [0.76, 0.59, 0], [-0.76, 0.59, 0]])
+    dimer = np.vstack((water + [0, 0, 1.5], -water - [0, 0, 1.5]))
+    self_match = mirror_coverage(identity("O")[1], [dict(id="D", size=2, xyz=dimer)])
+    assert self_match["matches"] == {"D": "D"} and not self_match["unmatched"]
+
+    # Independent analytical check for one missing mirror well on the
+    # monomer side only. The frozen baseline does not acquire a multiplier.
+    m, d = _minima()
+    original = series([m, d], [298.0], [0.1])[0]
+    stress = series([m, d], [298.0], [0.1], mirrors={"unmatched": ["M1"]})[0]
+    assert stress["thermochemistry"] == original["thermochemistry"]
+    scenario = stress["scenarios"]["distinct_mirror_wells"]
+    assert scenario["delta_ln_K"] == pytest.approx(-math.log(4.0))
+    assert scenario["points"][0]["paired"] < original["points"][0]["fraction_of_units_paired"]
 
 
 def test_ensemble_symmetry_degeneracy_and_pressure_standard():

@@ -6,7 +6,8 @@ from pathlib import Path
 
 from storca.association import R, load_model, study
 from storca.gas_decisions import reference_design, select
-from storca.gas_search import plan
+from storca.gas_search import identity, plan
+from storca.gas_study import mirror_coverage
 from storca.gas_thermo import EH
 
 
@@ -58,6 +59,9 @@ def controls():
             "rdkit": s["rdkit"],
             "trials": s["trials"],
             "status": s["status"],
+            "monomer_seed_mirrors": mirror_coverage(
+                identity(sm)[1], [r for r in s["candidates"] if r["size"] == 1]
+            ),
             "seeds": {r["id"]: r["motif"] for r in s["candidates"]},
         }
     model, _ = load_model("CC(=O)O")

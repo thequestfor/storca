@@ -19,6 +19,31 @@ from storca.local_mode_fd import ANGSTROM_PER_BOHR
 from storca.spectroscopy_runtime import SpectroscopyRuntime
 
 
+def test_native_frame_and_input_footer_do_not_mask_geometry_or_deck_changes():
+    deck = ["! r2SCAN-3c TightSCF NoAutoStart Freq", "* xyz 0 1", "O 0 0 0", "*"]
+    first = "\n".join(f"| {i + 1}> {line}" for i, line in enumerate(deck[:-1]))
+    for last in (
+        "|  4> **                         ****END OF INPUT****",
+        "|  4> *\n|  5>  \n|  6>    ****END OF INPUT****",
+    ):
+        echo = first + "\n" + last
+        gas_native._check_input_echo(deck, echo)
+        for altered in (
+            echo.replace("O 0 0 0", "O 1 0 0"),
+            echo.replace("TightSCF", "NormalSCF"),
+            echo + "\n|  7> %freq end",
+        ):
+            with pytest.raises(ValueError, match="echo"):
+                gas_native._check_input_echo(deck, altered)
+
+    xyz = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]])
+    moved = xyz[:, [2, 0, 1]] + [0.33, -0.64, 0.12]
+    assert gas_native._geometry_error(moved, xyz) < 1.0e-12
+    for broken in (-moved, moved[[0, 2, 1, 3]], moved + np.diag([0.0002, 0.0, 0.0, 0.0])[:, :3]):
+        with pytest.raises(ValueError, match="geometry"):
+            gas_native._geometry_error(broken, xyz)
+
+
 def _frequency(row, symbols, energy):
     def fields(values):
         return " ".join(map(str, values))
@@ -27,7 +52,8 @@ def _frequency(row, symbols, energy):
         return [fields(range(len(a))), *(f"{i} " + fields(r) for i, r in enumerate(a))]
 
     n = 3 * len(symbols)
-    x = np.array(row["xyz"]) / ANGSTROM_PER_BOHR
+    # The Hessian can use a different origin than the optimization XYZ.
+    x = (np.array(row["xyz"]) - [0.32846444, 0.03599383, -0.24784785]) / ANGSTROM_PER_BOHR
     masses = np.array([16.0 if a == "O" else 1.0 for a in symbols])
     # Positive, nondegenerate toy spring constants, no experimental inputs.
     h = np.diag(np.linspace(0.005, 0.08, n))

@@ -91,6 +91,35 @@ def _field(text, label, unit="Eh"):
     return _once(text, rf"^\s*{label}\s+\.\.\.\s+([-+0-9.Ee]+)\s+{unit}\b", label)
 
 
+def _check_input_echo(deck, text):
+    """Require all input lines, allowing ORCA's two native end-marker layouts."""
+    echo = [line.strip() for line in re.findall(r"^\|[ \t]*\d+>[ \t]*([^\n]*)", text, re.M)]
+    if echo and echo[-1] == "****END OF INPUT****":
+        echo.pop()
+        while echo and not echo[-1]:
+            echo.pop()
+    elif echo and re.fullmatch(r"\*{1,2}\s+\*{4}END OF INPUT\*{4}", echo[-1]):
+        # With no trailing newline ORCA can combine the geometry terminator
+        # and the footer on the same numbered line, showing a doubled star.
+        echo[-1] = "*"
+    if echo != [line.strip() for line in deck]:
+        raise ValueError("Native input echo mismatch")
+
+
+def _geometry_error(xyz, original):
+    """One frame for the entire complex. Preserve atom indices and handedness."""
+    x = np.asarray(xyz, dtype=float)
+    y = np.asarray(original, dtype=float)
+    if x.shape != y.shape or x.ndim != 2 or x.shape[1] != 3 or not np.isfinite([x, y]).all():
+        raise ValueError("Invalid Hessian geometry")
+    rotation = _alignment_rotation(x, y)
+    delta = (x - x.mean(axis=0)) @ rotation - (y - y.mean(axis=0))
+    error = float(np.max(np.linalg.norm(delta, axis=1)))
+    if error > 2e-5:
+        raise ValueError("Hessian geometry differs from optimization after rigid alignment")
+    return error
+
+
 def _orca(output):
     text = output.read_text(errors="replace")
     if (
@@ -102,13 +131,9 @@ def _orca(output):
         raise ValueError("Missing unique normal termination and converged SCF")
     # Bind the output to the ORCA deck, including the actual geometry.
     deck = output.with_name("job.inp").read_text().splitlines()
-    echo = re.findall(r"^\|\s*\d+> *([^\n]*)", text, re.M)
-    if (
-        not deck
-        or deck[0].split()[1:4] != METHOD
-        or [line.strip() for line in echo[: len(deck)]] != [line.strip() for line in deck]
-    ):
-        raise ValueError("Native method or input echo mismatch")
+    if not deck or deck[0].split()[1:4] != METHOD:
+        raise ValueError("Native electronic method mismatch")
+    _check_input_echo(deck, text)
     for name, expected in (("Total Charge", 0), ("Multiplicity", 1)):
         values = re.findall(rf"^\s*{name}\s+\w+\s+\.+\s+([-+0-9]+)\s*$", text, re.M)
         if not values or any(int(v) != expected for v in values):
@@ -164,8 +189,9 @@ def frequency_result(output, product, mol, opt, temperature):
         raise ValueError("Incomplete native Hessian") from error
     xyz = coords * ANGSTROM_PER_BOHR
     expected = tuple(a.GetSymbol() for a in mol.GetAtoms()) * opt["size"]
-    if labels != expected or not np.allclose(xyz, opt["xyz"], rtol=0, atol=2e-5):
-        raise ValueError("Hessian geometry or atom order differs from optimization")
+    if labels != expected:
+        raise ValueError("Hessian atom order differs from optimization")
+    alignment_error = _geometry_error(xyz, opt["xyz"])
     v = modes.frequencies_cm_1
     if len(v) != len(check["AllFrequencies"]) or len(v) != len(ir):
         raise ValueError("Incomplete normal mode evidence")
@@ -255,6 +281,7 @@ def frequency_result(output, product, mol, opt, temperature):
         "temperature_K": temperature,
         "pressure_atm": 1,
         "native_symmetry": native_sigma,
+        "maximum_aligned_displacement_A": alignment_error,
         "native_G_Eh": native_g,
         "native_H_Eh": native_h,
         "replay_error_kJ_mol": errors,

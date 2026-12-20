@@ -69,7 +69,10 @@ The product computes vibrational IR. Raman and NMR links from source records are
 - Geometry checks catch many collisions, fragment losses and reactions.
   Distances cannot establish bond order or rule out all electronic changes.
   Geometric symmetry, conformer equivalence and the small candidate budget
-  can bias entropy. Shallow wells can dissociate after zero point effects.
+  can bias entropy. An unmatched mirror image triggers a sensitivity test.
+  It can represent another conformer or a motion already represented within
+  one well. The check excludes stereospecified inputs. Shallow wells can
+  dissociate after zero point effects.
   A negative electronic binding energy alone establishes neither a stable
   finite-temperature pair nor a large population.
 - A conditional estimate covers the admitted set only. Missing minima,
