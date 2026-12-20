@@ -76,9 +76,16 @@ references](docs/physics.md#association-from-structure) explain the assumptions.
    modes, unscaled frequencies, a complete IR table and an independent
    mass-weighted Hessian and dipole replay. Use the same tolerances as isotope
    replay, plus squared overlap ≥0.99 within each 0.2 cm⁻¹ frequency neighborhood.
-   The original frequency job uses the first temperature and 1 atm,
-   QuasiRRHO disabled and an explicit 0 cm⁻¹ cutoff. Require independent H,
-   G and zero point energy to agree with ORCA within 0.05 kJ/mol at its
+   The native frequency job uses the first temperature and 1 atm,
+   QuasiRRHO disabled and a 1 cm⁻¹ cutoff. ORCA 6.1.0 included the six
+   projected zeros at a zero cutoff, making the vibrational energy undefined.
+   Check the echoed cutoff and match the actual thermal oscillator list to
+   all 3N − 6 internal modes. Reject the minimum if any internal frequency
+   lies at or below the cutoff. No mode is raised or silently discarded.
+   See the ORCA [frequency](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/frequencies.html)
+   and [thermochemistry](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/thermochemistry.html)
+   documentation. Require independent H, G and zero point energy to agree
+   with ORCA within 0.05 kJ/mol at its
    printed symmetry number. Recompute with the accepted geometric symmetry.
 4. [Thermodynamics](storca/gas_thermo.py) evaluates each temperature from the
    same unscaled modes, masses and rotational moments. Use molecular partition

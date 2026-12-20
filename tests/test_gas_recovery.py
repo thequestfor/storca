@@ -95,8 +95,8 @@ def _frequency(row, symbols, energy):
         "NORMAL MODES",
         "Temperature ... 298.00 K",
         "Pressure ... 1.00 atm",
-        "Cut-Off Frequency ... 0.00 cm^-1",
         "Quasi RRHO ... False",
+        *(f"freq. {v:.2f}  E(vib)   ...    0.01" for v in nu[6:]),
         "Symmetry Number: 1",
         f"Total Enthalpy ... {thermo['H_kJ_mol'] / EH} Eh",
         "GIBBS FREE ENERGY",
@@ -107,7 +107,25 @@ def _frequency(row, symbols, energy):
     return "\n".join(lines), "\n".join(data)
 
 
-def _simulate(monkeypatch, tmp_path, *, unbound=False):
+def test_native_rrho_excludes_only_projected_zeros():
+    text = "|  8>   CutOffFreq 1.0\nQuasi RRHO ... False\nfreq. 85.42 E(vib) ... 0.48"
+    internal = np.array([85.421])
+    gas_native._thermal_modes(text, internal)
+    for bad in (
+        text.replace("1.0", "0.0"),
+        text + "\nCut-Off Frequency ... 35.00 cm^-1",
+        text + "\nfreq. 0.00 E(vib) ... nan",
+        text.replace("0.48", "nan"),
+        text.replace("85.42", "33.33"),
+        text.split("freq.")[0],
+    ):
+        with pytest.raises(ValueError):
+            gas_native._thermal_modes(bad, internal)
+    with pytest.raises(gas_native.Rejected, match="cutoff"):
+        gas_native._thermal_modes(text, np.array([0.9, 85.421]))
+
+
+def _simulate(monkeypatch, tmp_path, *, unbound=False, zero_exit=False):
     search = plan("O")
     search["candidates"] = search["candidates"][:2]
     monkeypatch.setattr(gas_workflow, "plan", lambda _: search)
@@ -130,7 +148,9 @@ def _simulate(monkeypatch, tmp_path, *, unbound=False):
         energy = -76.0 * size + (0 if size == 1 else 0.01 if unbound else -0.02)
         status = 0
         if native == "xtb":
-            text = f"GEOMETRY OPTIMIZATION CONVERGED\nTOTAL ENERGY {energy} Eh\nnormal termination of xtb"
+            text = (
+                f"GEOMETRY OPTIMIZATION CONVERGED\nTOTAL ENERGY {energy} Eh\nnormal termination of xtb"
+            )
         else:
             deck = (folder / "job.inp").read_text().splitlines()
             text = "\n".join(f"| {i + 1}> {line}" for i, line in enumerate(deck))
@@ -142,7 +162,12 @@ def _simulate(monkeypatch, tmp_path, *, unbound=False):
                 text += "THE OPTIMIZATION HAS CONVERGED"
             text += "\nORCA TERMINATED NORMALLY"
             if not unbound and key == "D1" and native == "opt" and folder.name == "attempt-1":
-                status = 3
+                if zero_exit:
+                    text = text.replace(
+                        "ORCA TERMINATED NORMALLY", "ORCA finished by error termination in PROPERTIES"
+                    )
+                else:
+                    status = 3
         # The actual watchdog, sidecar hashing, ledger and job state are exercised.
         code = f"from pathlib import Path; Path({gas_native.PRODUCT[native]!r}).write_text({product!r}); print({text!r}); raise SystemExit({status})"
         return real(self, [sys.executable, "-c", code], **kwargs)
@@ -151,16 +176,25 @@ def _simulate(monkeypatch, tmp_path, *, unbound=False):
     return tmp_path / "gas"
 
 
-def test_recover_without_refunding_or_using_changed_evidence(tmp_path, monkeypatch):
-    root = _simulate(monkeypatch, tmp_path)
+@pytest.mark.parametrize("zero_exit", [False, True])
+def test_recover_without_refunding_or_using_changed_evidence(tmp_path, monkeypatch, zero_exit):
+    root = _simulate(monkeypatch, tmp_path, zero_exit=zero_exit)
     gas_workflow.run_study("O", root, pressures=[0.01, 0.1], width=5.0, temperatures=[298.0, 320.0])
     with pytest.raises(RuntimeError, match="exit code"):
         gas_workflow.run_study("O", root, resume=True, compute=True)
     with pytest.raises(RuntimeError, match="incomplete"):
         gas_workflow.run_study("O", root, resume=True)
+    if zero_exit:
+        failed = root / "jobs" / "D1" / "opt" / "attempt-1" / "run.out"
+        saved = failed.read_bytes()
+        failed.write_bytes(saved + b"changed")
+        with pytest.raises(RuntimeError, match="no longer matches"):
+            gas_workflow.run_study("O", root, resume=True, compute=True)
+        failed.write_bytes(saved)
     report, path = gas_workflow.run_study("O", root, resume=True, compute=True)
     assert report["status"] == "conditional_estimate"
     assert report["spending"]["failed_attempts"] == [5]
+    assert report["spending"]["orca_error_termination_with_zero_exit"] == ([5] if zero_exit else [])
     assert report["spending"]["invocations"] == 7 and report["spending"]["reused_attempts"] == [
         1,
         2,

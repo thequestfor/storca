@@ -39,6 +39,9 @@ BUDGET = SpectroscopyBudget(
 )
 GUARDS = dict(available_before=4 * GIB, available_during=3 * GIB // 2, max_swap_growth=GIB // 2)
 METHOD = ["r2SCAN-3c", "TightSCF", "NoAutoStart"]
+# At zero ORCA 6.1 can treat the six projected zeros as oscillators.
+# Check the actual list of thermal modes before admitting any RRHO result.
+RRHO_CUTOFF = 1.0
 XTB = ["seed.xyz", "--gfn", "2", "--opt", "normal", "--chrg", "0", "--uhf", "0", "--norestart"]
 PRODUCT = {"xtb": "xtbopt.xyz", "opt": "job.xyz", "freq": "job.hess"}
 
@@ -73,7 +76,7 @@ def input_files(symbols, xyz, kind, temperature):
         )
         text = inp.read_text().replace("%pal", "%maxcore 1500\n%pal")
         if kind == "freq":
-            text = text.replace("%freq\n", "%freq\n  QuasiRRHO false\n  CutOffFreq 0.0\n")
+            text = text.replace("%freq\n", f"%freq\n  QuasiRRHO false\n  CutOffFreq {RRHO_CUTOFF}\n")
             inp.write_text(text)
             orca_frequency_temperature_input_evidence(inp, temperature)
         files["job.inp"] = text
@@ -166,6 +169,25 @@ def geometry_result(output, product, symbols, mol, size, kind):
         raise Rejected(str(error)) from error
 
 
+def _thermal_modes(text, frequencies):
+    """ORCA can omit the cutoff summary with QuasiRRHO false. Verify the input and all oscillators."""
+    cutoff = _once(text, r"^\|\s*\d+>\s*CutOffFreq\s+(\S+)\s*$", "RRHO cutoff")
+    if cutoff != RRHO_CUTOFF or (
+        "Cut-Off Frequency" in text and _field(text, "Cut-Off Frequency", "cm") != cutoff
+    ):
+        raise ValueError("Unverified RRHO cutoff")
+    if np.any(frequencies <= cutoff):
+        raise Rejected("Internal mode at or below the native thermal cutoff")
+    rows = re.findall(r"^\s*freq\.\s+(\S+)\s+E\(vib\)\s+\.\.\.\s+(\S+)", text, re.M)
+    values = np.asarray(rows, dtype=float)
+    if (
+        len(rows) != len(frequencies)
+        or not np.isfinite(values).all()
+        or not np.allclose(values[:, 0], frequencies, rtol=0, atol=0.02)
+    ):
+        raise ValueError("Thermal oscillators differ from internal modes")
+
+
 def frequency_result(output, product, mol, opt, temperature):
     text = _orca(output)
     check = frequency_stability_check(output, imag_tol=0)
@@ -175,7 +197,6 @@ def frequency_result(output, product, mol, opt, temperature):
         abs(_field(text, "Temperature", "K") - temperature) > 0.0051
         or _field(text, "Pressure", "atm") != 1
         or not re.search(r"Quasi RRHO\s+\.\.\.\s+False", text, re.I)
-        or _field(text, "Cut-Off Frequency", "cm") != 0
     ):
         raise ValueError("Unverified RRHO conditions or standard state")
     energy = _once(text, r"^\s*FINAL SINGLE POINT ENERGY\s+([-+0-9.Ee]+)\s*$", "frequency energy")
@@ -197,6 +218,7 @@ def frequency_result(output, product, mol, opt, temperature):
         raise ValueError("Incomplete normal mode evidence")
     if np.any(v[6:] <= 0):
         raise Rejected("Nonpositive internal frequency")
+    _thermal_modes(text, v[6:])
     if (
         np.any(v[:6] != 0.0)
         or np.any(ir[:, 2] < 0)
@@ -281,6 +303,8 @@ def frequency_result(output, product, mol, opt, temperature):
         "temperature_K": temperature,
         "pressure_atm": 1,
         "native_symmetry": native_sigma,
+        "thermal_cutoff_cm_1": RRHO_CUTOFF,
+        "internal_modes_counted": len(v) - 6,
         "maximum_aligned_displacement_A": alignment_error,
         "native_G_Eh": native_g,
         "native_H_Eh": native_h,
@@ -303,7 +327,9 @@ def match_fragments(mol, minima):
                 for perm in maps:
                     y = frag[perm]
                     rot = _alignment_rotation(y, x)
-                    rms = np.sqrt(np.mean(np.sum(((y - y.mean(0)) @ rot - (x - x.mean(0))) ** 2, axis=1)))
+                    rms = np.sqrt(
+                        np.mean(np.sum(((y - y.mean(0)) @ rot - (x - x.mean(0))) ** 2, axis=1))
+                    )
                     matches.append((rms, monomer, perm, rot))
             rms, ref, perm, rot = min(matches, key=lambda s: s[0])
             part = dimer["_q"][:, offset + perm] @ rot
@@ -335,16 +361,32 @@ def match_fragments(mol, minima):
                 line["character"] = "primarily intermolecular"
 
 
+def _orca_aborted(entry):
+    """Some ORCA drivers return zero after a module explicitly reports failure."""
+    if entry["kind"] == "xtb" or entry["status"] != "process_completed":
+        return False
+    path = Path(entry["output"])
+    text = path.read_text(errors="replace")
+    if "ORCA finished by error termination" not in text or "ORCA TERMINATED NORMALLY" in text:
+        return False
+    # Never turn altered evidence into permission to spend a second invocation.
+    hashes = {**entry["input_hashes"], **entry["sidecar_hashes"], str(path): entry["output_sha256"]}
+    if any(sha256_file(Path(p)) != digest for p, digest in hashes.items()):
+        raise RuntimeError("Native evidence no longer matches aborted attempt")
+    return True
+
+
 class Jobs:
     """Re-read immutable native outputs. Reserve only absent work under a run lock."""
 
     def __init__(self, root, manifest, progress=print, *, allow_launch=True):
         self.allow_launch = allow_launch
-        self.root, self.manifest, self.progress = root.resolve(), manifest.resolve(), progress
+        self.root, self.manifest, self.progress = (root.resolve(), manifest.resolve(), progress)
         self.runtime = SpectroscopyRuntime(
             self.root / "ledger.json", campaign_id=sha256_file(self.manifest), budget=BUDGET
         )
         self.reused = []
+        self.aborted = []
         receipts = self.runtime.snapshot()["attempts"]
         accounted = set()
         for number, entry in enumerate(receipts, 1):
@@ -358,6 +400,8 @@ class Jobs:
             ):
                 raise ValueError("Ledger rows do not identify unique local attempts")
             accounted.add(folder)
+            if _orca_aborted(entry):
+                self.aborted.append(number)
         for path in (self.root / "jobs").glob("*/*/attempt-*/run.out"):
             if path.parent not in accounted:
                 raise ValueError("Unaccounted native output. Inspect ledger before resuming.")
@@ -367,7 +411,9 @@ class Jobs:
         task = self.root / "jobs" / row["id"] / kind
         files = input_files(symbols * row["size"], row["xyz"], kind, temperature)
         previous = [a for a in state["attempts"] if Path(a["cwd"]).parent == task]
-        successful = [a for a in previous if a["status"] == "process_completed"]
+        successful = [
+            a for a in previous if a["status"] == "process_completed" and a["number"] not in self.aborted
+        ]
         if successful:
             (entry,) = successful
             folder = Path(entry["cwd"])
@@ -420,6 +466,11 @@ class Jobs:
                 sidecars=(folder / PRODUCT[kind],),
                 **GUARDS,
             )
+            if _orca_aborted(entry):
+                self.aborted.append(entry["number"])
+                raise RuntimeError(
+                    f"ORCA error termination despite exit code zero. Inspect {entry['output']}"
+                )
         product = folder / PRODUCT[kind]
         if not product.is_file() or str(product) not in entry.get("sidecar_hashes", {}):
             raise ValueError(f"Process ended without the required {kind} product")

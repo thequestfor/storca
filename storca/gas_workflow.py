@@ -239,7 +239,10 @@ def _spending(jobs):
             a.get("allocated_core_seconds", a["timeout_seconds"]) for a in attempts
         ),
         "reused_attempts": jobs.reused,
-        "failed_attempts": [a["number"] for a in attempts if a["status"] == "failed"],
+        "failed_attempts": [
+            a["number"] for a in attempts if a["status"] == "failed" or a["number"] in jobs.aborted
+        ],
+        "orca_error_termination_with_zero_exit": jobs.aborted,
         "unresolved_attempts": [a["number"] for a in attempts if a["status"] == "running"],
         "peak_sampled_rss": max((a.get("peak_sampled_rss", 0) for a in attempts), default=0),
         "ledger_sha256": sha256_file(jobs.runtime.path),
