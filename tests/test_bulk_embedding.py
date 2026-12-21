@@ -73,4 +73,6 @@ def test_trajectory_and_two_seed_acceptance():
         "finite_difference_validation_passed": True, "held_out_gain_reproduced": True,
         "maximum_block_center_change_cm-1": 2, "maximum_block_width_change_cm-1": 5,
     } for seed in (1, 2)]
-    assert evaluate_bulk_embedding_acceptance(seeds)["status"] == "accepted"
+    report = evaluate_bulk_embedding_acceptance(seeds)
+    assert report["status"] == "failed_closed"
+    assert report["acceptance_gates"]["source_bound_evidence_complete"] is False

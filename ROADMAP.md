@@ -1,490 +1,133 @@
-# STORCA Experimental Spectrum Roadmap
+# STORCA scientific roadmap
 
-## Product objective
+**Decide which change in a spectrum a proposed molecular model can predict,
+what uncertainty remains and which measurement would reveal an error.**
+The first quantitative case is association in an ideal vapor. The longer
+research problem is the line shape of a hydrogen-bonded liquid.
 
-STORCA should progress from calculating harmonic molecular spectra to predicting
-condition-matched experimental FTIR spectra. Given a chemical system, phase,
-temperature, composition, and measurement configuration, the target product
-should reproduce the experimentally meaningful quantities:
+This file is the active roadmap. The [earlier plan](https://github.com/thequestfor/storca/blob/a0bddd09f360986dbbb01a3f1da136e5fa09252a/ROADMAP.md)
+preserves the original milestones. See [methods](METHODS.md) for equations,
+[research context](docs/physics.md) for literature and falsification tests
+and [benchmarks](benchmarks/README.md) for scores.
 
-- band positions and assignments;
-- band widths, asymmetry, and overlap;
-- relative and, when the required sample data exist, absolute intensities;
-- conformer, environment, and speciation contributions;
-- the sample and instrument response; and
-- uncertainty and applicability diagnostics.
+## Evidence today
 
-The pipeline must keep two products separate:
+A calculation can pass a numerical check while its physical interpretation
+remains unresolved. The paired acid study used fresh xTB and ORCA jobs.
+The published-input pressure experiment still runs offline.
 
-1. **Intrinsic spectrum**: the predicted absorption of the modeled molecular or
-   condensed-phase system before the measurement transfer function.
-2. **Rendered spectrum**: the intrinsic prediction transformed through an
-   explicit sample and instrument model.
+| Component | Access and verification | Remaining scientific limit |
+| --- | --- | --- |
+| Identity and reference records | `molecule`, offline RDKit, optional exact-identity PubChem enrichment | Availability, licensing, phase and comparability of each source |
+| Conformer IR | `spectrum`, GOAT/xTB or RDKit seeds, ORCA optimization and frequency checks, cache and resume. Retained native calculations and earlier comparisons | Conformer completeness, energy model and scale factors |
+| Clusters and transfer | Eligible liquid `spectrum` runs use small hydrogen-bonded clusters, restrained xTB sampling, mode-based selection, adaptive acquisition and frequency-transfer checks | Conditional sampling and chemical domain. No equilibrium liquid claim |
+| Mode identity and convergence | Internal coordinates for equal-size systems, local X–H matching across sizes, overlap, center, width and new-class checks. Numerical tests | Mixed and degenerate modes, fingerprint transfer, convergence across independent ensembles |
+| Bulk sampling and embedding | Research modules for GROMACS, shell extraction, point charges and local finite differences. Native methanol diagnostics. Separate from routine prediction | Temperature and sampling checks failed. No admissible bulk weights |
+| Automatic vapor association | `predict --plan`, `--compute` and `--resume`. Two acids, seven verified minima, pressure and temperature series, conditional IR and charged recovery | [Native results](benchmarks/README.md#native-results) overestimate association by 3.81× and 4.61×. One optimized acetic acid pair lacks a frequency check. Transfer beyond acids remains open |
+| Vapor populations and absorption | `predict` and `infer-association`, conservation and inverse checks, published thermochemical and harmonic inputs, retrospective IR comparison | Experimental pressure response, other species and absolute areas remain unverified |
+| Solvent and mass perturbations | `spectrum --cpcm` plan and input tests. `isotope` analytic check and retained native parent replay | Fresh solvent runs, matched standards, isotope-dependent populations and anharmonicity |
+| Physical optics | `ir-render`, gas `spectrum` and pressure scenarios. Area conservation, transmission, Fresnel and saturation controls. Retained gas data replay | Absolute molecular response, actual instrument line spread and independent optical standards |
+| Measurement comparison | `ir-check`, `ir-change` and `ir-evaluate-physical`, synthetic controls and earlier digitized references | Prospective tests on matched independent measurements |
+| Measurement choice | `ir-design`, dense covariance and nonlinear loading checks. Pressure-pair sensitivity tested against finite perturbations | Replicated noise, real standards and observed error rates |
 
-STORCA must not create experimental resemblance using decorative noise,
-arbitrary broadening, hidden per-molecule shifts, or fitting to held-out test
-spectra. An exact trace is not a well-defined target without the corresponding
-phase, temperature, concentration, path length or ATR configuration,
-resolution, apodization, and other relevant experimental metadata.
+### Preserve the useful failures
 
-## Target scientific architecture
+- The earlier cluster pipeline collapses unsupported ensemble spreads to
+  weighted centers. Inspect coverage, stationarity, independent sample count
+  and order sensitivity before trusting any width. Two consecutive passing
+  representative comparisons use center changes below 5 cm⁻¹, width changes
+  below 10 cm⁻¹ or 10%, spectral overlap above 0.98, mode overlap at least
+  0.45 and no new important class. Passing these software criteria only
+  establishes stability within a sampled model.
+- A single retained embedded methanol O–H projection gave 3,653.37 cm⁻¹,
+  down 165.51 cm⁻¹ from its matched isolated projection. Two finite-difference
+  steps differed by 0.94 cm⁻¹. Its source ensemble failed admission.
+  The later sampling validation stopped at 785 ps during a wall-time
+  overrun. Keep the failed evidence. A separate isotope replay changes the
+  isolated full harmonic mode from 3,819.40 to 2,780.82 cm⁻¹. The two
+  isolated calculations use different mode definitions.
+- A local linear correction once assigned high power to an impurity
+  proportional to the host. Bound the entire host-loading curve and check
+  baseline leakage. Repeating the counterexample now gives no resolved test.
 
-```text
-chemical identity and experimental conditions
-  -> conformers, species, clusters, solvent or crystal environments
-  -> finite-temperature sampling and defensible populations
-  -> mode-character identification across changing geometries
-  -> multi-fidelity frequencies and intensities
-  -> anharmonicity and resonance treatment
-  -> intrinsic line shapes and uncertainty
-  -> sample and instrument transfer function
-  -> condition-matched validation
+## Next scientific decisions, in order
+
+1. **Separate binding energy error from entropy error.** Keep the
+   [paired gas protocol](benchmarks/association/native-protocol.json)
+   and both primary scores frozen. The entropy scenario reduces the
+   formation error to 1.14× for acetic acid and 3.17× for formic acid.
+   First compare calculated enthalpy and entropy separately against
+   independent temperature series. Then design an equal-geometry test
+   of improved relative electronic energies across all admitted minima,
+   holding thermal terms fixed. Test low-frequency torsions separately.
+   Require improvement on independent compounds and temperatures before
+   changing defaults. An agreement caused by cancelling errors will not
+   establish transfer to gas methanol or ethanol.
+2. **Test the pressure law.** Obtain the replicated, unsaturated carbonyl series
+   described in the [benchmark](benchmarks/README.md#what-measurement-would-matter).
+   Verify the dynamic range before selecting pressures. Predict an interior
+   ratio blind and compare to fixed composition at the same measurement
+   budget. Require improvement beyond repeatability and consistent K across
+   bands. Investigate residuals before changing the quantum method.
+3. **Check transfer to a new perturbation.** Freeze a second temperature
+   and a second associating compound before accessing targets. Track relative
+   errors, absolute areas, unresolved fraction and acquisition time.
+   Demonstrate that comparing changes improves over predicting absolute
+   positions alone. Verify the gas-cell decision on separately measured
+   blanks and standards at several host concentrations. Check empirical
+   false alarms and power against the declared model.
+4. **Spend quantum work where it affects the result.** A common intensity
+   factor cancels in the inverse. For that observable, prioritize the test
+   of its constancy. For absolute absorption, rank uncertain responses by
+   propagated impact on the requested area or centroid per core-hour.
+   Compare with stratified and diversity-only acquisition at equal budgets.
+   Keep an exploration allocation for unsampled classes. Require improvement
+   on held-out compounds and report failed work, wall time and abstention.
+   Stop when further precision cannot change the measurement decision.
+5. **Admit a liquid ensemble before predicting a liquid width.** Check
+   independent temperatures, density, hydrogen-bond distributions, trajectory
+   continuity and block stability under the frozen methanol protocol.
+   Separately test shell radius, point-charge effects, stationarity and
+   transfer on excluded environments. Reject any apparent advantage lost
+   across independent seeds. Keep direct local DFT diagnostic until then.
+6. **Test the origins of band shape.** Compare a static mixture with a
+   time-ordered frequency and dipole response using identical sampling and
+   optics. Test resonances and anharmonic intensities on tractable molecules
+   first. Require changes in width, asymmetry and integrated absorption to
+   improve over simple controls beyond replicate scatter. Validate uncertainty
+   coverage on independent compounds, conditions and instruments before
+   publishing calibrated intervals.
+
+## Compute boundary
+
+The paired acid budget is spent. Reweighting retained minima and
+comparing with independent thermodynamic data require no new native jobs.
+Further electronic or torsional calculations need a separate budget.
+The next optional solvent
+engineering check is a single ethanol seed. Preview without running ORCA.
+
+```sh
+storca spectrum --smiles CCO --cpcm water --conformer-engine rdkit \
+  --initial-conformers 1 --max-conformers 1 --max-orca-jobs 1 --cores 1 --dry-run
 ```
 
-This architecture generalizes the current hydrogen-bond work. O-H and N-H
-stretches remain important validation cases, but the implementation must also
-track carbonyls, C-O and C-N modes, C-H stretches and bends, aromatic and ring
-modes, torsions, and the coupled fingerprint region.
-
-## Current baseline
-
-The repository already contains important pieces of this architecture:
-
-- reproducible ORCA calculation contracts, caching, and resume behavior;
-- GOAT conformer generation and monomer spectra;
-- diverse xTB dimer and trimer generation for small protic systems;
-- topology-aware environment selection under a hard ORCA-job budget;
-- local X-H mode projection and matching across cluster sizes;
-- environment-sufficiency and effective-sample-size gates;
-- adaptive environment convergence diagnostics;
-- separate monomer, dimer, network, raw, ensemble, and final spectrum outputs;
-- reliability warnings for poorly stationary snapshot Hessians; and
-- an initial condition-aware benchmark and calibration framework.
-
-Important limitations remain:
-
-- environment populations are conditional restrained-trajectory occupancies,
-  not unbiased liquid free-energy populations;
-- the sampled clusters do not yet constitute a finite-temperature bulk liquid,
-  solution, or crystal ensemble;
-- equal-size mode identity now uses a general internal-coordinate description,
-  but mixed-size environment matching remains specialized toward local X-H
-  stretches;
-- full ORCA Hessians still carry too much of the environment workload;
-- representative DFT corrections are transferred to the sampled xTB ensemble
-  for validated local X--H classes, but remain diagnostic until order-robust
-  convergence passes;
-- anharmonicity, resonances, and vibrational lifetimes are not modeled at the
-  level required for general experimental line shapes; and
-- sample and instrument metadata are not yet a complete rendering contract.
-
-## Status vocabulary
-
-Roadmap items use the following states:
-
-- **Available**: implemented and exercised by the current test suite.
-- **Partial**: useful implementation exists, but does not yet satisfy the target
-  scientific contract.
-- **Planned**: not yet implemented as a supported pipeline feature.
-
-No partial component should be presented as a completed physical model. In
-particular, vacuum electronic-energy Boltzmann weights must never be labeled as
-liquid populations, and a residual display width must never be labeled as an
-environment width.
-
-## Milestone 0: Harden the current environment pipeline
-
-**Status: Available, with continuing hardening.**
-
-Purpose: preserve the reliability gains already made and provide a stable base
-for broader band classes.
-
-Deliverables:
-
-- versioned environment-sampling, convergence, and band schemas;
-- environment sufficiency based on independent clusters, nonzero frequency
-  variance, geometric diversity, effective sample size, and matching
-  confidence;
-- explicit `insufficient_environment_sampling` and unconverged states;
-- distinct calculated, residual, and instrument width components;
-- deterministic representative selection and resumable calculations; and
-- regression fixtures for methanol and a non-hydrogen-bonded control.
-
-Exit gate: identical inputs and cached calculations reproduce the same selected
-environments, diagnostics, bands, and spectra; insufficient evidence fails
-closed rather than producing a realistic-looking width.
-
-## Milestone 1: Define experimental contracts and general band identity
-
-**Status: Partial. Versioned reference contracts, intrinsic/rendered separation,
-and equal-size internal-coordinate fingerprints are available; generalized
-mixed-size atom mapping and locked condition-complete partitions remain.**
-
-Purpose: make every comparison condition-matched and replace mode-number
-tracking with chemically meaningful mode character.
-
-Deliverables:
-
-- an `ExperimentalCondition` contract containing phase, temperature, pressure,
-  composition, concentration, and measurement configuration when known;
-- a versioned reference manifest with source provenance, digitization method,
-  uncertainty, and immutable train, validation, and holdout membership;
-- generalized internal-coordinate participation fingerprints for stretches,
-  bends, torsions, ring modes, and collective modes;
-- atom-mapped mode-overlap matching across conformers, environments, and
-  cluster sizes;
-- stable band classes that survive mode reordering and avoided crossings; and
-- baseline metrics for centers, FWHM, asymmetry, integrated regional intensity,
-  whole-spectrum overlap, missing bands, spurious bands, and accuracy per ORCA
-  job.
-
-Exit gate: controlled fixtures correctly track carbonyl, C-O, C-N, C-H,
-aromatic, X-H, and coupled fingerprint modes through geometry changes and mode
-crossings. Every validation spectrum either has a compatible condition contract
-or is explicitly excluded from quantitative scoring.
-
-## Milestone 2: Build large, finite-temperature environment ensembles
-
-**Status: Partial: restrained dimer/trimer trajectories, decorrelated extraction,
-and conditional trajectory occupancies are implemented.**
-
-Purpose: use many inexpensive configurations to represent the environment
-distribution while keeping quantum-chemistry cost bounded.
-
-Deliverables:
-
-- interaction-site discovery beyond hydrogen bonds, including strong dipoles,
-  ionic contacts, carbonyl solvation, and relevant pi interactions;
-- restrained xTB scans and short finite-temperature trajectories;
-- decorrelated snapshot extraction and clustering by interaction geometry,
-  molecular orientation, local field, energy, and estimated mode shifts;
-- dimers, trimers, and selected larger central-molecule environments subject to
-  atom-count and ORCA-job caps;
-- population weights in this order of preference: trajectory occupancy,
-  free-energy-informed xTB populations, then explicitly labeled stratified
-  equal weights; and
-- convergence over the inexpensive ensemble before expensive representatives
-  are requested.
-
-The large ensemble is essential. The small ORCA set is not intended to be the
-ensemble; it is the calibration set for the ensemble.
-
-Exit gate: repeated seeded runs give statistically compatible centers, widths,
-and populations; effective sample size and structural coverage pass configured
-thresholds; and no vacuum-energy weighting is described as a bulk population.
-
-## Milestone 3: Transfer DFT accuracy across the xTB ensemble
-
-**Status: Partial: snapshot Hessians and fail-closed local X--H transfer are implemented.**
-
-Purpose: calculate dozens or hundreds of environment contributions without an
-ORCA Hessian for every snapshot.
-
-Deliverables:
-
-- environment-preserving DFT micro-relaxation and gradient diagnostics for
-  representative snapshots;
-- xTB local-mode or full-mode frequency estimates for all retained snapshots;
-- full ORCA Hessians for a small number of representatives;
-- local-mode finite differences for important modes where a full Hessian is not
-  cost-effective;
-- mode-character- and environment-class-aware frequency corrections such as
-
-  ```text
-  nu_estimated(snapshot) = nu_xTB(snapshot)
-                         + nu_DFT(representative)
-                         - nu_xTB(representative)
-  ```
-
-- an analogous, separately validated treatment for intensity corrections; and
-- transfer uncertainty that increases outside the representative set's domain.
-
-Representative selection must cover populated clusters and retain meaningful
-finite-temperature higher-energy configurations. Selecting only the
-lowest-energy geometries is not acceptable.
-
-Exit gate: cross-validation on withheld DFT representatives shows that transfer
-improves upon uncorrected xTB and meets a predeclared error target. Poorly
-stationary or out-of-domain representatives are reported, not silently used.
-
-Implemented now: resumable unrestrained GFN2-xTB snapshot Hessians, parsed IR
-intensities and normal coordinates, internal-coordinate fingerprints, same-
-geometry xTB/ORCA local X--H pairing, additive corrections, applicability
-distance and uncertainty, leave-one-representative-out validation, and cheap-
-ensemble convergence diagnostics with stratified ordering and candidate
-bootstrap intervals. A gated hybrid diagnostic combines transferred local
-frequencies, representative-ORCA class intensities, and representative ORCA
-nonlocal modes. Environment-preserving constrained DFT refinement and an
-unrestrained gradient stationarity gate are also available. Projected local
-X--H finite differences now use two mass-weighted displacement sizes, analytic
-ORCA gradients and dipoles, Richardson extrapolation, a displacement-stability
-gate, and an actual-process invocation ledger. Validated artifacts can replace
-the matching local snapshot-Hessian transfer pair. Representative acquisition is now
-mode-class-aware: prevalent sampled classes receive coverage before remaining
-jobs are assigned by diversity, and failed transfer classes reprioritize the
-pending ORCA queue after each batch. Remaining: generalized mixed-size non-X--H
-transfer, automatic budget-aware execution of the implemented local-mode
-finite differences for structures that fail the gradient gate,
-snapshot-specific validated intensity transfer, and unbiased/reweighted bulk
-trajectory populations beyond the current restrained finite-cluster protocol.
-
-Static ensemble extension is now available as a resumable command. It preserves
-the initial ensemble, adds independently seeded balanced 20-candidate rounds,
-reuses all prior xTB optimizations and Hessians, evaluates convergence on real
-cumulative acquisition rounds, reports bootstrap precision separately, and
-requests additional ORCA coverage only for out-of-domain corrected snapshots.
-The retained methanol 40→60→80→100 exercise reached numerical round stability
-without reaching the declared bootstrap-precision gate, demonstrating the
-intended fail-closed distinction.
-
-## Milestone 4: Add adaptive multi-fidelity convergence
-
-**Status: Partial for the current environment representatives.**
-
-Purpose: spend the next ORCA job only when it is likely to change the answer.
-
-The convergence controller will evaluate batches using:
-
-- important band centers;
-- frequency standard deviations and equivalent FWHM values;
-- integrated intensities;
-- whole-spectrum overlap;
-- band-class discovery; and
-- transfer-model uncertainty and coverage.
-
-The existing target is two consecutive stable batches with center changes below
-5 cm-1, width changes below 10 cm-1 or 10%, overlap above 0.98, and no new
-significant band class. These thresholds must remain configurable and recorded
-in the calculation contract. Reaching the hard budget first produces an
-unconverged result, not a false success.
-
-Exit gate: convergence decisions are reproducible, traceable to batch metrics,
-and validated against deliberately extended calculations.
-
-## Milestone 5: Model anharmonicity and resonances
-
-**Status: Planned.**
-
-Purpose: correct systematic harmonic errors and recover spectral structure that
-cannot arise from harmonic fundamentals alone.
-
-Deliverables:
-
-- a validated scaled-harmonic baseline by method and mode class;
-- one-dimensional local potentials for selected strongly anharmonic modes;
-- selective VPT2 or an equivalent treatment where stationary structures and
-  cost permit it;
-- automatic resonance-risk detection;
-- Fermi resonance, overtone, and combination-band handling in applicable
-  fidelity tiers; and
-- temperature-dependent hot-band contributions where experimentally relevant.
-
-This layer must be selective: applying an expensive anharmonic method everywhere
-would undermine the ensemble strategy, while ignoring resonance physics would
-leave important regions experimentally wrong.
-
-Exit gate: each enabled correction improves held-out condition-matched spectra
-for its declared applicability class without increasing spurious-band rates.
-
-## Milestone 6: Predict physical intensities and intrinsic line shapes
-
-**Status: Partial for harmonic intensities and decomposed display widths;
-planned for physical lifetime models.**
-
-Purpose: replace generic peak broadening with separately interpretable sources
-of line shape.
-
-Deliverables:
-
-- intensity changes across conformers and environments;
-- unit-area line profiles whose integrated intensities are conserved;
-- separate conformer, environment, homogeneous lifetime, rotational, and
-  instrument contributions;
-- asymmetric and non-Gaussian environment distributions when supported by the
-  sampled frequencies;
-- mode-class lifetime or homogeneous-width models with provenance and
-  uncertainty; and
-- absolute absorbance only when concentration, path length, and the required
-  optical data are available.
-
-Exit gate: regional integrated intensity is conserved through broadening,
-component widths are auditable, and held-out width and asymmetry metrics improve
-over the residual-width baseline.
-
-## Milestone 7: Add phase, sample, and instrument models
-
-**Status: Partial for generic residual and instrument broadening.**
-
-Purpose: turn the intrinsic prediction into the spectrum expected from a stated
-measurement rather than from an unspecified instrument.
-
-Deliverables:
-
-- distinct applicability paths for gas, solution, neat liquid, and solid or
-  crystal samples;
-- solution composition and explicit-solvent contracts;
-- crystal or periodic environment support when cluster models are inadequate;
-- transmission rendering from concentration and path length;
-- ATR rendering from incidence angle, crystal properties, and refractive-index
-  information;
-- resolution, line-spread function, apodization, sampling grid, and other
-  instrument metadata; and
-- `spectrum_intrinsic.csv` and `spectrum.csv` as first-class, separate outputs.
-
-Exit gate: one intrinsic spectrum can be rendered through multiple known
-measurement configurations with predictable, independently tested changes. A
-missing measurement contract produces a standardized simulation, clearly
-labeled as such.
-
-## Milestone 8: Run the benchmark and calibration program
-
-**Status: Partial.**
-
-The initial validation set should include methanol, ethanol, water, acetic acid,
-methylamine, and a non-hydrogen-bonded control such as hexane. It should then
-expand across functional groups, molecular sizes, phases, temperatures, and
-measurement modes.
-
-For every case, evaluate:
-
-- band-center error;
-- FWHM and envelope-asymmetry error;
-- whole-spectrum and regional overlap;
-- integrated regional intensity;
-- missing and spurious bands;
-- uncertainty coverage;
-- computational cost; and
-- accuracy gained per ORCA job.
-
-Calibration data, validation data, and held-out data must be separated by
-molecule or chemical family as appropriate. Calibration versions must record
-their training references and content hashes. Thresholds for promotion must be
-locked before the held-out evaluation is run.
-
-Exit gate: an ablation report shows the contribution of environment sampling,
-DFT transfer, anharmonicity, line shapes, and measurement rendering. Improvements
-must persist outside the calibration set.
-
-## Milestone 9: Enable the experimental-spectrum pipeline by default
-
-**Status: Planned.**
-
-The new pipeline becomes the default only when all of the following are true:
-
-- condition-matched held-out center, width, overlap, and intensity metrics
-  improve over the current monomer and residual-width baseline;
-- non-hydrogen-bonded controls do not acquire artificial broad bands;
-- missing- and spurious-band rates do not regress materially;
-- reported uncertainty has acceptable empirical coverage;
-- convergence and sufficiency statuses remain honest under hard budgets;
-- calculations are deterministic or statistically reproducible as applicable;
-- cache, resume, schema migration, and provenance tests pass; and
-- the improvement per ORCA job justifies the selected default fidelity.
-
-Until those gates pass, the feature remains opt-in and its outputs identify the
-experimental capabilities that are incomplete.
-
-## Target fidelity tiers
-
-The exact counts remain capped by the calculation contract and may be reduced by
-atom count, charge, method support, or the hard ORCA-job budget.
-
-| Fidelity | Environment sampling target | Expensive reference target | Physical model target |
-| --- | --- | --- | --- |
-| `fast` | none or monomer conformers | monomers only | harmonic intrinsic spectrum |
-| `auto` | roughly 30-50 optimized poses or snapshots | 3-4 representative environments | validated transfer where available |
-| `balanced` | roughly 50-100 poses or a short trajectory | 5-7 representative environments | broader transfer and selected corrections |
-| `accurate` | longer dynamics with dimers, trimers, and selected larger environments | 8-12 representative environments | selective anharmonicity, resonances, and richer phase treatment |
-
-These are target definitions, not a claim that every row is currently
-implemented. Every run must record what was actually executed.
-
-## Target output contract
-
-The eventual output set should include:
-
-- `experimental-condition.json`;
-- `environment-sampling.json`;
-- `environment-convergence.json`;
-- `environment-geometries/`;
-- `mode-character.json` or equivalent per-band mode data;
-- `spectrum_monomer.csv`;
-- `spectrum_dimer.csv`;
-- `spectrum_network.csv`;
-- `spectrum_intrinsic.csv`;
-- `spectrum.csv`;
-- `uncertainty.json`; and
-- `evaluation.json` when a compatible reference is supplied.
-
-Each reported band should eventually contain at least:
-
-```json
-{
-  "center_cm-1": 3350.0,
-  "center_uncertainty_cm-1": 18.0,
-  "conformer_fwhm_cm-1": 8.0,
-  "environment_fwhm_cm-1": 210.0,
-  "homogeneous_fwhm_cm-1": 12.0,
-  "residual_fwhm_cm-1": 6.0,
-  "instrument_resolution_cm-1": 4.0,
-  "integrated_intensity": 1.0,
-  "mode_character": ["O-H stretch", "hydrogen-bonded"],
-  "environments": 7,
-  "effective_sample_size": 5.4,
-  "population_source": "trajectory_occupancy",
-  "converged": true,
-  "reliability": "validated"
-}
-```
-
-Fields unsupported by a run must be absent or explicitly unavailable; they must
-not be filled with plausible defaults.
-
-## Immediate implementation sequence
-
-The next work should be delivered in small, testable increments:
-
-1. **Experimental and reference contracts**: finish the condition schema,
-   reference provenance, fixed data splits, and baseline evaluation report.
-2. **General mode-character layer**: implement internal-coordinate fingerprints
-   and matching fixtures beyond X-H stretches.
-3. **Intrinsic/rendered output split**: make the scientific prediction distinct
-   from residual and instrument rendering throughout the schema and reports.
-4. **DFT-transfer pilot**: add environment-preserving representative
-   micro-relaxation, xTB snapshot frequencies, correction transfer, and
-   cross-validation on methanol plus controls.
-5. **Short xTB dynamics**: use decorrelated snapshot occupancy for populations
-   and extend adaptive convergence to the inexpensive ensemble.
-6. **Generalize environment chemistry**: add non-hydrogen-bond interactions and
-   validate carbonyl, amine, aromatic, and hydrocarbon cases.
-7. **Add selective anharmonic and line-shape layers** only after the ensemble and
-   transfer errors are measurable.
-8. **Calibrate and run the locked held-out benchmark** before changing defaults.
-
-The order is deliberate: a much larger ensemble without reliable mode identity
-cannot be combined correctly; expensive physics without a condition-matched
-benchmark cannot be judged; and instrument rendering cannot repair an
-incorrect intrinsic spectrum.
-
-## Cross-cutting engineering rules
-
-- Fail closed when sampling, matching, convergence, or transfer evidence is
-  insufficient.
-- Keep hard atom-count, wall-time, and ORCA-job limits enforceable.
-- Preserve deterministic plans, seeds, content hashes, and calculation
-  provenance.
-- Make cached and resumed runs scientifically equivalent to uninterrupted runs.
-- Attach uncertainty and an applicability status to every calibrated result.
-- Prevent training-reference leakage into validation and holdout evaluation.
-- Require an ablation and held-out improvement before enabling a new physical
-  layer by default.
-- Keep raw, intrinsic, and rendered outputs available so every transformation is
-  auditable.
-
-## What success means
-
-Success is not a curve that merely looks more experimental. It is a spectrum
-whose centers, distributions, intensities, line shapes, and measurement effects
-are traceable to explicit models, whose limitations are visible, and whose
-accuracy is demonstrated on condition-matched molecules that were not used to
-calibrate it.
+After separate approval only, omit `--dry-run` to execute. One conformer can
+require **two** ORCA invocations, optimization and frequency. Proposed external
+limits are one core, 4 GiB memory, 2 GiB scratch and one hour total, with
+no automatic retries. These are planning limits, with actual resource use
+unmeasured. Enforce them with the execution environment. Verify the intended
+charge, connectivity, CPCM keywords, normal termination, optimized minimum,
+frequencies and continuum report. On interruption, inspect the retained
+directory and remaining allowance before `storca spectrum-resume RUN_DIRECTORY`.
+Only compatible completed work may be reused. `storca spectrum-finalize
+RUN_DIRECTORY` rebuilds products from retained data. A matched gas control
+and independent solution measurements would require their own study.
+
+Methanol recovery is a separate private, source-bound experiment. Keep the
+original ledger and checkpoint. The prepared allocation needs explicit
+approval, an awake workstation and at least 20 GiB free at startup. It
+allows 15 sequential native calls, four cores, 16 GiB, a combined liquid
+ceiling of 12 hours and about 4.5 hours remaining. The first call checks
+checkpoint compatibility. No automatic retries or new quantum work.
+The public toolbox does not distribute private trajectories or authorize
+this recovery.

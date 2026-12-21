@@ -45,21 +45,6 @@ def harmonic_method_profile(name: str = "b3lyp-def2-svp") -> dict:
         raise ValueError(f"Unknown harmonic method profile '{name}'. Available: {choices}") from error
 
 
-def arkane_model_chemistry(profile: dict) -> str:
-    """Return Arkane's model-chemistry spelling for a retained ORCA profile."""
-    method = str(profile.get("method") or "").strip()
-    basis = str(profile.get("basis") or "").strip()
-    if not method:
-        raise ValueError("The ORCA method profile does not identify its method")
-    # ORCA composite methods carry their basis/dispersion recipe in the method
-    # name and Arkane/RMG recognizes that name as one level of theory.
-    if method.casefold().endswith("-3c"):
-        return method
-    if not basis:
-        raise ValueError("A non-composite ORCA method needs a basis for Arkane")
-    return f"{method}/{basis}"
-
-
 def resolve_scale_factor(profile_name: str, explicit_scale_factor: float | None) -> tuple[float, str]:
     """Resolve an override while recording whether it came from a named profile."""
     profile = harmonic_method_profile(profile_name)

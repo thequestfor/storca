@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -5,7 +6,8 @@ import numpy as np
 
 from storca.direct_local_dft import (
     DirectLocalDFTConfig, assemble_direct_local_dft,
-    coordination_class_coverage, plan_six_representative_direct_local_dft,
+    coordination_class_coverage, collect_direct_local_modes, plan_six_representative_direct_local_dft,
+    replay_direct_local_dft_report,
     write_direct_local_dft_artifacts,
 )
 
@@ -51,7 +53,9 @@ def test_assembler_replaces_only_oh_and_never_uses_xtb(tmp_path):
 
 def test_coverage_counts_independent_environments_and_ess(tmp_path):
     conformers = [_conformer(tmp_path, index) for index in range(1, 4)]
-    _, _, modes, _ = assemble_direct_local_dft(conformers)
+    # This test measures FD environment coverage, independently of Hessian
+    # identity evidence needed to authorize a spectral replacement.
+    modes = collect_direct_local_modes(conformers)
     coverage = coordination_class_coverage(
         row for row in modes if row.get("validation_status")
     )
@@ -81,3 +85,38 @@ def test_24_call_plan_exposes_nine_mode_inconsistency(tmp_path):
     plan = plan_six_representative_direct_local_dft(conformers)
     assert plan["required_additional_orca_invocations"] == 36
     assert plan["status"] == "failed_closed_budget_or_coverage"
+
+
+def test_combined_direct_receipt_binds_and_replays_native_bond_sources(tmp_path, monkeypatch):
+    conformer = _conformer(tmp_path, 1)
+    wrapper_path = Path(conformer["local_mode_output"])
+    native_path = wrapper_path.parent / "direct-bond-000" / "local-modes.json"
+    native_path.parent.mkdir()
+    native_xyz = native_path.with_name("input.xyz")
+    native_xyz.write_bytes(Path(conformer["optimized_xyz"]).read_bytes())
+    hashes = {str(native_xyz.resolve()): hashlib.sha256(native_xyz.read_bytes()).hexdigest()}
+    modes = json.loads(wrapper_path.read_text())["modes"]
+    native_path.write_text(json.dumps({"modes": modes, "artifact_hashes": hashes}))
+    wrapper = {
+        "kind": "orca_projected_local_modes_direct_ensemble_input", "modes": modes,
+        "bond_results": [{"bond_index": 0, "artifact": str(native_path)}],
+    }
+    wrapper_path.write_text(json.dumps(wrapper))
+    calls = []
+
+    def replay(path):
+        calls.append(path)
+        return {"status": "verified", "artifact_hashes": hashes}
+
+    monkeypatch.setattr("storca.direct_local_dft.replay_retained_local_modes", replay)
+    report = write_direct_local_dft_artifacts(tmp_path, [conformer])
+    assert report["acceptance_gates"]["native_local_modes_source_bound"]["passed"]
+    result = replay_direct_local_dft_report(report)
+    assert result["verification_status"] == "verified"
+    assert set(calls) == {native_path.resolve()}
+
+    wrapper["modes"][0]["frequency_cm-1"] += 100
+    wrapper_path.write_text(json.dumps(wrapper))
+    changed = write_direct_local_dft_artifacts(tmp_path, [conformer])
+    assert changed["acceptance_gates"]["native_local_modes_source_bound"]["passed"] is False
+    assert replay_direct_local_dft_report(changed)["verification_status"] == "failed_closed"

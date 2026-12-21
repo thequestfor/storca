@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import csv
+import hashlib
 import json
 import math
 from pathlib import Path
+import re
 from typing import Iterable
 
 import numpy as np
@@ -104,7 +107,7 @@ def statistical_inefficiency(values: Iterable[float]) -> dict:
         return {"integrated_autocorrelation_time_frames": None, "effective_sample_size": 0.0}
     centered = data - data.mean()
     variance = float(np.dot(centered, centered))
-    if variance <= 0:
+    if variance <= 0 or np.ptp(data) == 0:
         return {"integrated_autocorrelation_time_frames": 1.0, "effective_sample_size": float(len(data))}
     # FFT autocorrelation avoids the quadratic cost of long MD observables.
     fft_size = 1 << (2 * len(data) - 1).bit_length()
@@ -317,6 +320,7 @@ def run_embedded_local_mode_snapshot(
     method_keywords: list[str] | None = None,
     finite_difference_config: LocalModeFiniteDifferenceConfig | None = None,
     job_label: str = "embedded-local-mode-finite-differences",
+    campaign_runtime=None, ncores: int = 8,
 ) -> dict:
     """Run the central O--H projected mode with fixed retained point charges."""
     embedding = json.loads(Path(snapshot["embedding_input"]).read_text())
@@ -330,9 +334,10 @@ def run_embedded_local_mode_snapshot(
             "coordination_class": "embedded_first_shell", "heavy_atom": 1,
             "hydrogen_atom": 2, "molecule_index": 0,
         }], job_dir, hard_orca_invocation_cap=maximum_orca_invocations,
-        ncores=8, method_keywords=method_keywords,
+        ncores=ncores, method_keywords=method_keywords,
         config=finite_difference_config,
         point_charge_file=point_charges,
+        campaign_runtime=campaign_runtime,
     )
     return {
         **snapshot, "status": result["status"],
@@ -345,8 +350,12 @@ def optimize_embedded_qm_shell(
     method_keywords: Iterable[str] = ("B3LYP", "def2-SVP", "Opt", "TightSCF", "NoAutoStart"),
     constrain_heavy_atoms: bool = True,
     job_label: str = "embedded-qm-relaxation",
+    campaign_runtime=None,
 ) -> dict:
     """Relax the extracted QM first shell in its frozen electrostatic environment."""
+    if campaign_runtime is None or "optimization" not in campaign_runtime.budget.allowed_kinds:
+        raise RuntimeError("Embedded optimization requires a separately authorized shared campaign allocation")
+    campaign_runtime.require_capacity(1)
     embedding = json.loads(Path(snapshot["embedding_input"]).read_text())
     source_xyz = Path(embedding["qm_geometry"])
     point_charge_value = embedding.get("point_charge_file")
@@ -369,9 +378,16 @@ def optimize_embedded_qm_shell(
     point_charge_block = f"%pointcharges \"{point_charges.name}\"\n" if source_pc is not None else ""
     inp.write_text(
         f"! {' '.join(method_keywords)}\n%pal nprocs {int(ncores)} end\n"
+        f"%maxcore {int(.75 * campaign_runtime.budget.maximum_memory_bytes / 1_000_000 / ncores)}\n"
         f"{point_charge_block}{geometry_block}* xyzfile 0 1 {xyz.name}\n"
     )
-    run_orca(inp)
+    from src.orca_runner import find_orca, validate_orca_output
+    inputs = [inp, xyz] + ([point_charges] if source_pc is not None else [])
+    campaign_runtime.run([str(Path(find_orca()).resolve()), inp.name], cwd=output_dir,
+                         output=inp.with_suffix(".out"), kind="optimization",
+                         ncores=ncores, input_files=inputs)
+    if not validate_orca_output(inp.with_suffix(".out"))["normal_termination"]:
+        raise RuntimeError("Embedded optimization lacks ORCA normal termination")
     optimized = inp.with_suffix(".xyz")
     if not optimized.is_file():
         raise RuntimeError("Embedded ORCA optimization produced no final XYZ geometry")
@@ -428,28 +444,352 @@ def write_embedded_local_dft_ensemble(
 def evaluate_bulk_embedding_acceptance(
     seed_reports: list[dict], *, config: BulkEmbeddingConfig | None = None,
 ) -> dict:
-    """Require independent-seed, held-out-block, convergence, and FD evidence."""
+    """Recompute a restricted bulk O--H comparison from hashed retained inputs.
+
+    A seed report must contain ``seed`` and ``evidence={path, sha256}``. The
+    schema-v2 evidence JSON inventories every dependency as ``artifacts``
+    (path/sha256 records), and names ``protocol``, ``observations``,
+    ``selection`` and ``snapshots``. Each snapshot names its ``snapshot_id``,
+    ``embedded_local_modes`` and same-geometry ``isolated_local_modes``.
+
+    The protocol names intrinsic prediction/reference condition JSON files and
+    a Napierian coefficient CSV, plus a common frequency scale/residual FWHM.
+    Observations retain seed, raw time/block/thermodynamic records, and paths
+    to the native trajectory and velocity-generation MDP. Selection uses the
+    existing acquisition/heldout snapshot schema. All paths, including the
+    local-mode contracts, geometries, gradient inputs, outputs, engrad and point
+    charges, must be inventoried. Relative paths are resolved against the file
+    which contains them.
+
+    Legacy booleans and supplied summary errors are never acceptance evidence.
+    Hashes establish retained-input identity, not authenticity or a historical
+    prediction-before-reference timestamp. Acceptance is a restricted numerical
+    O--H block comparison, not whole-spectrum or molecular-transfer validation.
+    """
+    from .ir_contracts import intrinsic_condition_compatibility, sha256_file
+    from .experimental_ir import apply_measurement_response, resolve_experimental_profile
+    from .ir_quantities import strength_density_to_absorption_coefficient
+    from .local_mode_fd import (
+        _read_xyz, _richardson_result, local_stretch_displacement,
+        parse_orca_dipole, projected_local_mode_from_differences,
+    )
+    from .environment_refinement import parse_orca_engrad
+    from .direct_local_dft import spectrum_band_metrics
+    from src.orca_runner import validate_orca_output
+
     resolved = config or BulkEmbeddingConfig()
-    valid_trajectories = [item for item in seed_reports if (item.get("trajectory_validation") or {}).get("status") == "validated"]
-    finite_difference = all(bool(item.get("finite_difference_validation_passed")) for item in seed_reports)
-    heldout = all(bool(item.get("held_out_gain_reproduced")) for item in seed_reports)
-    block_convergence = all(
-        float(item.get("maximum_block_center_change_cm-1", math.inf)) <= resolved.maximum_block_center_change_cm_1
-        and float(item.get("maximum_block_width_change_cm-1", math.inf)) <= resolved.maximum_block_width_change_cm_1
-        for item in seed_reports
+    verified = []
+
+    def positive(value, name):
+        number = float(value)
+        if not math.isfinite(number) or number <= 0:
+            raise ValueError(f"nonpositive_or_nonfinite_{name}")
+        return number
+
+    for supplied in seed_reports:
+        if not isinstance(supplied, dict):
+            verified.append({"seed": None, "status": "failed_closed", "failures": ["seed_report_must_be_mapping"]})
+            continue
+        result = {"seed": supplied.get("seed"), "status": "failed_closed", "failures": []}
+        try:
+            seed = supplied["seed"]
+            if type(seed) is not int or seed < 0:
+                raise ValueError("invalid_seed_identity")
+            descriptor = supplied["evidence"]
+            evidence_path = Path(descriptor["path"]).resolve()
+            if sha256_file(evidence_path) != descriptor["sha256"]:
+                raise ValueError("evidence_manifest_hash_mismatch")
+            evidence = json.loads(evidence_path.read_text())
+            if (evidence.get("schema_version") != 2
+                    or evidence.get("kind") != "bulk_embedding_acceptance_evidence"
+                    or evidence.get("seed") != seed):
+                raise ValueError("unsupported_or_mismatched_bulk_evidence_contract")
+            inventory = {}
+            for entry in evidence["artifacts"]:
+                path = Path(entry["path"])
+                path = (evidence_path.parent / path).resolve() if not path.is_absolute() else path.resolve()
+                if path in inventory:
+                    raise ValueError("duplicate_evidence_inventory_path")
+                if sha256_file(path) != entry["sha256"]:
+                    raise ValueError(f"artifact_hash_mismatch:{path}")
+                inventory[path] = entry["sha256"]
+
+            def bound(value, parent=evidence_path.parent):
+                path = Path(value)
+                path = (parent / path).resolve() if not path.is_absolute() else path.resolve()
+                if path not in inventory:
+                    raise ValueError(f"unbound_artifact:{path}")
+                return path
+
+            def load(value, parent=evidence_path.parent):
+                path = bound(value, parent)
+                return json.loads(path.read_text()), path
+
+            protocol, protocol_path = load(evidence["protocol"])
+            if protocol.get("kind") != "bulk_embedding_acceptance_protocol" or protocol.get("schema_version") != 1:
+                raise ValueError("unsupported_bulk_acceptance_protocol")
+            condition, _ = load(protocol["prediction_condition"], protocol_path.parent)
+            reference_condition, _ = load(protocol["reference_condition"], protocol_path.parent)
+            compatibility = intrinsic_condition_compatibility(condition, reference_condition)
+            if (not compatibility["quantitative_comparison_allowed"]
+                    or condition["observable"] != "napierian_absorption_coefficient_cm-1"
+                    or condition["phase"] != "liquid"
+                    or condition["composition"] != {"CO": 1.0}
+                    or abs(float(condition["temperature_K"]) - resolved.temperature_K) > 2.0):
+                raise ValueError("incompatible_methanol_intrinsic_reference")
+            scale = positive(protocol["frequency_scale_factor"], "frequency_scale")
+            width = positive(protocol["residual_fwhm_cm_1"], "residual_width")
+            if not 0.8 <= scale <= 1.2:
+                raise ValueError("frequency_scale_outside_restricted_protocol")
+            reference_path = bound(protocol["reference_spectrum"], protocol_path.parent)
+            with reference_path.open(newline="") as handle:
+                data = list(csv.reader(handle))
+            if data[0] != ["wavenumber_cm-1", "napierian_absorption_coefficient_cm-1"]:
+                raise ValueError("reference_requires_explicit_napierian_coefficient_units")
+            reference = np.asarray([[float(x), float(y)] for x, y in data[1:]], dtype=float)
+            if (reference.ndim != 2 or reference.shape[0] < 3 or reference.shape[1] != 2
+                    or not np.isfinite(reference).all() or np.any(reference[:, 1] < 0)
+                    or np.any(np.diff(reference[:, 0]) <= 0)
+                    or reference[0, 0] > 2800 or reference[-1, 0] < 3900):
+                raise ValueError("invalid_or_incomplete_reference_coefficient_grid")
+            grid = np.arange(2800.0, 3900.5, 0.5)
+            reference_signal = np.interp(grid, reference[:, 0], reference[:, 1])
+            if not np.any(reference_signal > 0):
+                raise ValueError("zero_reference_band")
+            reference_metrics = spectrum_band_metrics(grid, reference_signal, 2800.0, 3900.0)
+            observations, observation_path = load(evidence["observations"])
+            if observations.get("seed") != seed:
+                raise ValueError("trajectory_observation_seed_mismatch")
+            trajectory = bound(observations["native_trajectory"], observation_path.parent)
+            mdp = bound(observations["velocity_generation_mdp"], observation_path.parent)
+            if not re.search(rf"(?im)^\s*gen-seed\s*=\s*{seed}\s*(?:;.*)?$", mdp.read_text()):
+                raise ValueError("native_velocity_seed_mismatch")
+            records = observations["records"]
+            if len(records) < 9:
+                raise ValueError("insufficient_trajectory_observations")
+            times = [float(row["time_ps"]) for row in records]
+            values = np.asarray([[float(row[key]) for key in (
+                "time_ps", "temperature_K", "density_g_cm3", "potential_energy", "h_bonds_per_molecule",
+            )] for row in records])
+            if not np.isfinite(values).all() or np.any(np.diff(times) <= 0):
+                raise ValueError("invalid_trajectory_observation_values_or_order")
+            trajectory_validation = validate_nvt_trajectory(records, config=resolved)
+            if trajectory_validation["status"] != "validated":
+                raise ValueError("recomputed_trajectory_validation_failed")
+            if any(item["effective_sample_size"] < 2.5 for item in trajectory_validation["statistics"].values()):
+                raise ValueError("insufficient_trajectory_effective_sample_size")
+            selection, _ = load(evidence["selection"])
+            if selection.get("kind") != "bulk_embedded_environment_selection":
+                raise ValueError("unsupported_environment_selection_contract")
+            selected = {}
+            blocks_by_role = {"acquisition": set(), "heldout": set()}
+            for role in blocks_by_role:
+                for row in selection[role]:
+                    if row["trajectory_seed"] != seed:
+                        continue
+                    identity = row["snapshot_id"]
+                    if identity in selected:
+                        raise ValueError("snapshot_reused_across_selection_roles")
+                    block = int(row["trajectory_block"])
+                    blocks_by_role[role].add(block)
+                    selected[identity] = {**row, "role": role, "block": block}
+            if (len(blocks_by_role["acquisition"]) < 2 or not blocks_by_role["heldout"]
+                    or blocks_by_role["acquisition"] & blocks_by_role["heldout"]):
+                raise ValueError("missing_or_overlapping_acquisition_heldout_blocks")
+            supplied_snapshots = {row["snapshot_id"]: row for row in evidence["snapshots"]}
+            if len(supplied_snapshots) != len(evidence["snapshots"]) or set(supplied_snapshots) != set(selected):
+                raise ValueError("snapshot_evidence_does_not_cover_frozen_selection")
+
+            def recompute_fd(value, embedded):
+                payload, mode_path = load(value)
+                contract, contract_path = load(payload["calculation_contract"], mode_path.parent)
+                if contract.get("kind") != "orca_projected_local_mode_finite_differences":
+                    raise ValueError("unsupported_local_mode_calculation_contract")
+                source = bound(contract_path.parent / "input.xyz")
+                if inventory[source] != contract["input_xyz_sha256"]:
+                    raise ValueError("local_mode_source_geometry_hash_mismatch")
+                symbols, coordinates, _ = _read_xyz(source)
+                if (len(symbols) % 6 or any(symbols[index:index + 6] != ["C", "O", "H", "H", "H", "H"]
+                                            for index in range(0, len(symbols), 6))):
+                    raise ValueError("bulk_fd_geometry_requires_contiguous_methanol_molecules")
+                bonds = contract["bonds"]
+                if len(bonds) != 1 or len(payload["modes"]) != 1:
+                    raise ValueError("bulk_gate_requires_one_central_oh_per_snapshot")
+                bond = bonds[0]
+                heavy, hydrogen = int(bond["heavy_atom"]), int(bond["hydrogen_atom"])
+                if (heavy != 1 or hydrogen != 2):
+                    raise ValueError("bulk_local_coordinate_is_not_oh")
+                steps = sorted(float(x) for x in contract["configuration"]["displacement_steps_angstrom"])
+                if (len(steps) != 2 or steps[0] <= 0 or not np.isfinite(steps).all()
+                        or not math.isclose(steps[1], 2 * steps[0], rel_tol=1e-8)):
+                    raise ValueError("unsupported_finite_difference_step_pair")
+                embedding = contract.get("electrostatic_embedding")
+                if bool(embedding) is not embedded:
+                    raise ValueError("baseline_embedding_attribution_mismatch")
+                per_step = []
+                for step in reversed(steps):
+                    calculations = {}
+                    for sign in (-1, 1):
+                        job = contract_path.parent / "bond-000" / f"step-{step:.6f}-{'plus' if sign > 0 else 'minus'}"
+                        inp, out, engrad, displaced = [bound(job / name) for name in (
+                            "gradient.inp", "gradient.out", "gradient.engrad", "geometry.xyz",
+                        )]
+                        expected, displacement = local_stretch_displacement(symbols, coordinates, heavy, hydrogen, sign * step)
+                        displaced_symbols, actual, _ = _read_xyz(displaced)
+                        if displaced_symbols != symbols or not np.allclose(expected, actual, rtol=0, atol=1e-9):
+                            raise ValueError("finite_difference_displaced_geometry_mismatch")
+                        text = inp.read_text()
+                        if not re.search(rf"(?im)^\s*\*\s+xyzfile\s+{int(contract['charge'])}\s+{int(contract['multiplicity'])}\s+geometry\.xyz\s*$", text):
+                            raise ValueError("finite_difference_input_geometry_or_state_mismatch")
+                        method_lines = [line.lstrip()[1:].lower().split() for line in text.splitlines() if line.lstrip().startswith("!")]
+                        method_tokens = {token for line in method_lines for token in line}
+                        if ("engrad" not in method_tokens
+                                or any(token.lower() not in method_tokens for keyword in contract["method_keywords"] for token in str(keyword).split())):
+                            raise ValueError("finite_difference_input_method_mismatch")
+                        if embedded:
+                            charges = bound(job / "embedding.pc")
+                            if (inventory[charges] != embedding["point_charge_sha256"]
+                                    or '%pointcharges "embedding.pc"' not in text):
+                                raise ValueError("finite_difference_embedding_mismatch")
+                        elif "%pointcharges" in text.lower():
+                            raise ValueError("isolated_baseline_contains_embedding")
+                        if not validate_orca_output(out)["normal_termination"]:
+                            raise ValueError("unterminated_native_gradient")
+                        gradient = np.asarray(parse_orca_engrad(engrad)["gradient_hartree_per_bohr"])
+                        if gradient.shape != coordinates.shape:
+                            raise ValueError("native_gradient_atom_count_mismatch")
+                        calculations[sign] = (gradient, parse_orca_dipole(out))
+                    per_step.append(projected_local_mode_from_differences(
+                        calculations[1][0], calculations[-1][0], calculations[1][1], calculations[-1][1],
+                        unit_vector=np.asarray(displacement["unit_vector"]), heavy_atom=heavy, hydrogen_atom=hydrogen,
+                        heavy_mass_u=displacement["heavy_mass_u"], hydrogen_mass_u=displacement["hydrogen_mass_u"], step_angstrom=step,
+                    ))
+                recomputed = _richardson_result(per_step[0], per_step[1], LocalModeFiniteDifferenceConfig().maximum_frequency_step_disagreement_cm_1)
+                if (recomputed["curvature_hartree_per_bohr2"] <= 0
+                        or recomputed["displacement_stability_status"] != "passed"
+                        or not math.isfinite(recomputed["frequency_cm-1"])
+                        or not math.isfinite(recomputed["intensity_km_mol"])):
+                    raise ValueError("recomputed_finite_difference_validation_failed")
+                for name in ("frequency_cm-1", "intensity_km_mol"):
+                    if not math.isclose(float(payload["modes"][0][name]), recomputed[name], rel_tol=1e-7, abs_tol=1e-6):
+                        raise ValueError("retained_local_mode_differs_from_native_recomputation")
+                recomputed["source_geometry_content_sha256"] = hashlib.sha256(json.dumps(
+                    {"symbols": symbols, "coordinates_angstrom": coordinates.round(12).tolist()}, sort_keys=True,
+                ).encode()).hexdigest()
+                return recomputed, contract
+
+            groups = {}
+            fd_summary = []
+            used_geometries = set()
+            for identity, snapshot in supplied_snapshots.items():
+                row = selected[identity]
+                time = float(row["time_ps"])
+                matched = [record for record in records if math.isclose(float(record["time_ps"]), time, abs_tol=1e-8)
+                           and int(record["trajectory_block"]) == row["block"]]
+                if len(matched) != 1:
+                    raise ValueError("snapshot_has_no_unique_trajectory_observation")
+                embedded, embedded_contract = recompute_fd(snapshot["embedded_local_modes"], True)
+                isolated, isolated_contract = recompute_fd(snapshot["isolated_local_modes"], False)
+                for key in ("input_xyz_sha256", "bonds", "charge", "multiplicity", "method_keywords"):
+                    if embedded_contract[key] != isolated_contract[key]:
+                        raise ValueError("embedded_baseline_not_same_geometry_and_method")
+                geometry_hash = embedded["source_geometry_content_sha256"]
+                if geometry_hash in used_geometries:
+                    raise ValueError("geometry_reused_as_independent_snapshot")
+                used_geometries.add(geometry_hash)
+                weight = positive(row["trajectory_occupancy_weight"], "snapshot_weight")
+                groups.setdefault(row["block"], []).append({
+                    "snapshot_id": identity, "time_ps": time, "role": row["role"], "weight": weight,
+                    "embedded": embedded, "isolated": isolated,
+                })
+                fd_summary.append({"snapshot_id": identity, "embedded": embedded, "isolated": isolated})
+            density = trajectory_validation["statistics"]["density_g_cm3"]["mean"]
+            sigma = width / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+            block_reports = []
+            for block, samples in sorted(groups.items()):
+                if len(samples) < 3 or len({row["time_ps"] for row in samples}) != len(samples):
+                    raise ValueError("insufficient_independent_block_snapshots")
+                weights = np.asarray([row["weight"] for row in samples])
+                weights /= weights.sum()
+                if 1.0 / float(np.square(weights).sum()) < 2.5:
+                    raise ValueError("insufficient_occupancy_effective_sample_size")
+                metrics = {}
+                for variant in ("embedded", "isolated"):
+                    strength = sum(
+                        weight * row[variant]["intensity_km_mol"]
+                        * np.exp(-0.5 * ((grid - scale * row[variant]["frequency_cm-1"]) / sigma) ** 2)
+                        / (sigma * math.sqrt(2.0 * math.pi)) for row, weight in zip(samples, weights)
+                    )
+                    alpha = strength_density_to_absorption_coefficient(
+                        strength, density_g_cm3=density, molar_mass_g_mol=METHANOL_MOLAR_MASS_G_MOL,
+                    )
+                    profile = resolve_experimental_profile(
+                        phase="liquid", measurement="transmission", instrument_resolution_cm_1=condition["resolution_cm_1"],
+                        apodization=condition["apodization"], residual_fwhm_cm_1=width,
+                    )
+                    signal = apply_measurement_response(grid, alpha, profile=profile)
+                    metrics[variant] = spectrum_band_metrics(grid, signal, 2800.0, 3900.0)
+                    if metrics[variant]["center_cm-1"] is None:
+                        raise ValueError("zero_recomputed_oh_band")
+                    metrics[variant]["reference_center_error_cm-1"] = abs(metrics[variant]["center_cm-1"] - reference_metrics["center_cm-1"])
+                    metrics[variant]["coefficient_rmse"] = float(np.sqrt(np.mean(np.square(signal - reference_signal))))
+                gain = (metrics["embedded"]["reference_center_error_cm-1"] < metrics["isolated"]["reference_center_error_cm-1"]
+                        and metrics["embedded"]["coefficient_rmse"] < metrics["isolated"]["coefficient_rmse"])
+                block_reports.append({"block": block, "role": samples[0]["role"], "snapshots": len(samples), "metrics": metrics, "gain_recomputed": gain})
+            centers = [row["metrics"]["embedded"]["center_cm-1"] for row in block_reports]
+            widths = [row["metrics"]["embedded"]["fwhm_cm-1"] for row in block_reports]
+            center_change, width_change = max(centers) - min(centers), max(widths) - min(widths)
+            convergence = (center_change <= resolved.maximum_block_center_change_cm_1
+                           and width_change <= resolved.maximum_block_width_change_cm_1)
+            heldout_gain = all(row["gain_recomputed"] for row in block_reports if row["role"] == "heldout")
+            if not convergence:
+                result["failures"].append("recomputed_block_distribution_unconverged")
+            if not heldout_gain:
+                result["failures"].append("recomputed_heldout_gain_not_reproduced")
+            result.update({
+                "status": "verified" if convergence and heldout_gain else "failed_closed",
+                "trajectory_validation_recomputed": trajectory_validation,
+                "trajectory_sha256": inventory[trajectory],
+                "protocol_sha256": inventory[protocol_path],
+                "evidence_manifest": {"path": str(evidence_path), "sha256": descriptor["sha256"]},
+                "source_artifact_count": len(inventory), "finite_difference_recomputed": fd_summary,
+                "blocks_recomputed": block_reports, "block_convergence_recomputed": convergence,
+                "maximum_block_center_change_cm-1": center_change, "maximum_block_width_change_cm-1": width_change,
+                "heldout_gain_recomputed": heldout_gain,
+                "seed_center_cm-1": float(np.mean(centers)), "seed_width_cm-1": float(np.mean(widths)),
+            })
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeError, OverflowError) as error:
+            result["failures"].append(str(error))
+        verified.append(result)
+
+    complete = bool(verified) and all(row["status"] == "verified" for row in verified)
+    distinct_seeds = len({row.get("seed") for row in verified if type(row.get("seed")) is int}) == len(verified) >= max(2, resolved.minimum_independent_seeds)
+    distinct_trajectories = len({row.get("trajectory_sha256") for row in verified}) == len(verified)
+    agreement = complete and (
+        max(row["seed_center_cm-1"] for row in verified) - min(row["seed_center_cm-1"] for row in verified) <= resolved.maximum_block_center_change_cm_1
+        and max(row["seed_width_cm-1"] for row in verified) - min(row["seed_width_cm-1"] for row in verified) <= resolved.maximum_block_width_change_cm_1
     )
     gates = {
-        "stable_trajectories": len(valid_trajectories) == len(seed_reports) and bool(seed_reports),
-        "at_least_two_independent_seeds": len({item.get("seed") for item in seed_reports}) >= resolved.minimum_independent_seeds,
-        "block_center_and_width_convergence": block_convergence,
-        "embedded_finite_difference_validation": finite_difference,
-        "gain_on_held_out_trajectory_blocks": heldout,
+        "source_bound_evidence_complete": complete,
+        "same_evaluation_protocol": complete and len({row["protocol_sha256"] for row in verified}) == 1,
+        "stable_trajectories": complete and all(row["trajectory_validation_recomputed"]["status"] == "validated" for row in verified),
+        "at_least_two_independent_seeds": distinct_seeds and distinct_trajectories,
+        "independent_seed_center_and_width_agreement": agreement,
+        "block_center_and_width_convergence": complete and all(row["block_convergence_recomputed"] for row in verified),
+        "embedded_finite_difference_validation": complete and all(row["finite_difference_recomputed"] for row in verified),
+        "gain_on_held_out_trajectory_blocks": complete and all(row["heldout_gain_recomputed"] for row in verified),
     }
     return {
-        "schema_version": 1, "kind": "explicit_bulk_liquid_embedding_acceptance",
-        "configuration": asdict(resolved), "seed_reports": seed_reports,
+        "schema_version": 2, "kind": "explicit_bulk_liquid_embedding_acceptance",
+        "configuration": asdict(resolved), "seed_reports": verified,
         "acceptance_gates": gates,
         "status": "accepted" if all(gates.values()) else "failed_closed",
+        "claim_scope": "source_bound_recomputed_methanol_oh_block_comparison",
+        "limitations": [
+            "Does not establish unbiased liquid populations, complete-spectrum accuracy, or prospective molecular transfer.",
+            "Retained trajectory observation caches are hash-bound inputs; binary trajectory extraction is not independently replayed here.",
+            "Hashes do not establish authenticity, preregistration timing, or independence from previously viewed experimental targets.",
+        ],
     }
 
 

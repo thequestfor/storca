@@ -1,0 +1,15 @@
+{
+  "source": "https://doi.org/10.1039/C4CP05684A",
+  "static_cell": {
+    "temperature_K": 298,
+    "standard_pressure_torr": 750,
+    "K": 1419,
+    "reported_uncertainty": 540,
+    "scope": "Figure 5 aggregate IR estimate using calculated intensities"
+  },
+  "assignments": {
+    "scope": "Table 3, jet-assisted gas assignments, independent of the chosen harmonic calculation",
+    "monomer_CO_cm_1": 1792,
+    "dimer_CO_cm_1": 1733
+  }
+}

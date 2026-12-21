@@ -1,0 +1,8 @@
+{
+  "model_sha256": "2ce11a157293585d4f22db80c5152842a3f139639e1696ca6951fce5b2a2d4ef",
+  "source": "https://doi.org/10.3390/molecules25092150",
+  "table": "Supplement S2, vapor NMR joint fit in FEP inserts",
+  "sd_H_kcal_mol": 0.54,
+  "sd_S_kcal_mol_K": 0.0015,
+  "cov_H_S_kcal2_mol2_K": 0.00080
+}

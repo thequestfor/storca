@@ -1,4 +1,5 @@
 import json
+import hashlib
 import math
 import tempfile
 import unittest
@@ -17,11 +18,44 @@ from storca.local_mode_fd import (
     local_stretch_displacement,
     parse_orca_dipole,
     projected_local_mode_from_differences,
+    replay_retained_local_modes,
     validate_local_modes_against_harmonic_subspace,
+    _richardson_result,
 )
 
 
 class LocalModeFiniteDifferenceTests(unittest.TestCase):
+    def test_replay_validates_exact_calculation_contract_before_parsing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            contract = root / "calculation-contract.json"
+            contract.write_text("{}\n")
+            result = root / "local-modes.json"
+            result.write_text(json.dumps({
+                "calculation_contract": "legacy/run/calculation-contract.json",
+                "artifact_hashes": {str(contract.resolve()): hashlib.sha256(contract.read_bytes()).hexdigest()},
+            }))
+            contract.write_text("{\"charge\": 1}\n")
+            with self.assertRaisesRegex(ValueError, "Missing or changed local-mode source: .*calculation-contract"):
+                replay_retained_local_modes(result)
+
+    def test_converged_curvature_does_not_admit_a_nonstationary_bond(self):
+        def pair(step,shift):
+            plus=np.zeros((2,3));minus=np.zeros((2,3))
+            h=step/ANGSTROM_PER_BOHR;offset=-.55*shift/ANGSTROM_PER_BOHR
+            plus[1,0]=.55*h+offset;plus[0,0]=-plus[1,0]
+            minus[1,0]=-.55*h+offset;minus[0,0]=-minus[1,0]
+            return projected_local_mode_from_differences(plus,minus,np.zeros(3),np.zeros(3),
+                unit_vector=np.array([1.,0,0]),heavy_atom=0,hydrogen_atom=1,
+                heavy_mass_u=15.999,hydrogen_mass_u=1.00794,step_angstrom=step)
+        result=_richardson_result(pair(.01,.05),pair(.005,.05),20)
+        self.assertEqual(result['displacement_stability_status'],'passed')
+        self.assertEqual(result['stationarity_status'],'failed')
+        self.assertAlmostEqual(result['estimated_stationary_shift_angstrom'],.05)
+        minimum=_richardson_result(pair(.01,0),pair(.005,0),20)
+        self.assertEqual(minimum['stationarity_status'],'passed')
+        self.assertEqual(minimum['estimated_stationary_shift_angstrom'],0)
+
     def test_displacement_changes_only_bond_length_and_preserves_pair_center_of_mass(self):
         symbols = ["O", "H", "C"]
         coordinates = np.asarray([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [2.0, 1.0, 0.0]])

@@ -1,8 +1,0 @@
-matplotlib==3.10.8
-numpy==2.4.2
-openbabel==3.1.1.1
-pubchempy==1.0.5
-rdkit==2025.9.3
-Requests==2.32.5
-rich==14.3.2
-typer==0.21.1

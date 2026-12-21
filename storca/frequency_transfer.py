@@ -747,7 +747,12 @@ def build_frequency_transfer_artifacts(run_dir: Path) -> dict:
     )
     conformers = json.loads(conformers_path.read_text())
     pairs = []
-    for representative, conformer in zip(selected, conformers):
+    replay_failures = []
+    by_position = {int(item["index"]): item for item in conformers}
+    for representative in selected:
+        conformer = by_position.get(int(representative["selected_position"]))
+        if conformer is None:
+            continue
         candidate_id = representative.get("source_xtb_candidate_id")
         frequency_output = conformer.get("frequency_output")
         hessian = Path(frequency_output).with_suffix(".hess") if frequency_output else None
@@ -778,10 +783,28 @@ def build_frequency_transfer_artifacts(run_dir: Path) -> dict:
                     / "local-mode-finite-differences" / "local-modes.json"
                 )
             local_mode_path = Path(local_mode_path)
-            local_mode_payload = (
-                json.loads(local_mode_path.read_text())
-                if local_mode_path.is_file() else None
-            )
+            local_mode_payload = None
+            if local_mode_path.is_file():
+                from .local_mode_fd import replay_retained_local_modes
+
+                try:
+                    replay = replay_retained_local_modes(local_mode_path)
+                    local_contract = replay["calculation_contract"]
+                    spectrum_contract = json.loads(
+                        Path(frequency_output).with_name("calculation-contract.json").read_text(),
+                    )
+                    geometry_hash = hashlib.sha256(Path(conformer["optimized_xyz"]).read_bytes()).hexdigest()
+                    expected_method = spectrum_contract["method_keywords"] or ["B3LYP", "def2-SVP", "NoAutoStart"]
+                    if (
+                        local_contract["input_xyz_sha256"] != geometry_hash
+                        or local_contract.get("electrostatic_embedding")
+                        or local_contract["method_keywords"] != expected_method
+                        or any(local_contract[key] != spectrum_contract[key] for key in ("charge", "multiplicity"))
+                    ):
+                        raise ValueError("Local mode differs from the spectrum geometry, method or state")
+                    local_mode_payload = replay
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+                    replay_failures.append({"representative": conformer["index"], "reason": str(error)})
             representative_pairs = gate_representative_pairs_by_stationarity(
                 representative_pairs, conformer, local_mode_payload,
             )
@@ -789,6 +812,7 @@ def build_frequency_transfer_artifacts(run_dir: Path) -> dict:
     validation = apply_ensemble_transfer_coverage(
         validate_frequency_transfer(pairs), xtb_records, pairs,
     )
+    validation["local_mode_replay_failures"] = replay_failures
     acquisition_path = run_dir / "environment-acquisition.json"
     if acquisition_path.is_file():
         acquisition = json.loads(acquisition_path.read_text())

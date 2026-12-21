@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 
 import numpy as np
@@ -158,6 +159,8 @@ def write_oplsaa_methanol_topology(output_dir: Path, *, molecule_count: int) -> 
     lines += [
         "", "[ bonds ]", "; ai aj funct; parameters from oplsaa.ff/ffbonded.itp",
         "1 2 1", "2 3 1", "1 4 1", "1 5 1", "1 6 1", "",
+        "[ pairs ]", "; Explicit 1-4 interactions: gen-pairs generates parameters, not this list",
+        "3 4 1", "3 5 1", "3 6 1", "",
         "[ angles ]", "3 2 1 1", "4 1 2 1", "5 1 2 1", "6 1 2 1",
         "4 1 5 1", "4 1 6 1", "5 1 6 1", "",
         "[ dihedrals ]", "; alcohol torsions from OPLS-AA",
@@ -248,32 +251,51 @@ def run_stage(
     threads: int = 8,
     accelerator: str = "auto",
     resume: bool = True,
+    campaign_runtime=None,
 ) -> dict:
+    if campaign_runtime is None or "molecular_dynamics" not in campaign_runtime.budget.allowed_kinds:
+        raise RuntimeError("GROMACS stages require a separately authorized shared campaign allocation")
+    if accelerator != "cpu":
+        raise RuntimeError("Shared campaign GPU memory accounting is not implemented; select CPU explicitly")
+    if "preprocessing" not in campaign_runtime.budget.allowed_kinds:
+        raise RuntimeError("GROMACS preprocessing needs explicit shared campaign accounting")
+    campaign_runtime.require_capacity(2)
     seed_dir = Path(seed_dir)
     predecessors = {"minim": "initial.gro", "heat": "minim.gro", "npt": "heat.gro", "nvt": "npt.gro", "production": "nvt.gro"}
     checkpoints = {"npt": "heat.cpt", "nvt": "npt.cpt", "production": "nvt.cpt"}
     command = [str(Path(gmx).resolve()), "grompp", "-f", f"{stage}.mdp", "-c", predecessors[stage], "-p", "topol.top", "-o", f"{stage}.tpr", "-po", f"{stage}-expanded.mdp", "-maxwarn", "0"]
     if stage in checkpoints:
         command += ["-t", checkpoints[stage]]
-    _run(command, seed_dir)
-    env = os.environ.copy()
+    sources = [seed_dir / f"{stage}.mdp", seed_dir / predecessors[stage],
+               seed_dir / "topol.top", seed_dir / "methanol-oplsaa.itp"]
+    force_field = Path(gmx).resolve().parents[1] / "share/gromacs/top/oplsaa.ff"
+    sources += [force_field / name for name in ("forcefield.itp", "ffbonded.itp", "ffnonbonded.itp")]
+    if stage in checkpoints:
+        sources.append(seed_dir / checkpoints[stage])
+    campaign_runtime.run(command, cwd=seed_dir, output=seed_dir/f"{stage}-preprocessing-stdout.log",
+                         kind="preprocessing", ncores=1, input_files=sources)
     mdrun = [
         str(Path(gmx).resolve()), "mdrun", "-deffnm", stage,
         "-ntmpi", "1", "-ntomp", str(threads), "-pin", "on",
     ]
-    gpu_support = (gromacs_version(gmx).get("gpu_support") or "").lower()
-    use_gpu = accelerator == "gpu" or (accelerator == "auto" and gpu_support not in {"", "disabled", "none"})
-    if use_gpu:
-        mdrun += ["-nb", "gpu", "-pme", "gpu", "-bonded", "gpu", "-update", "cpu"]
+    mdrun += ["-nb", "cpu", "-pme", "cpu", "-bonded", "cpu", "-update", "cpu"]
     checkpoint = seed_dir / f"{stage}.cpt"
     resumed = bool(resume and checkpoint.is_file())
     if resumed:
         mdrun += ["-cpi", checkpoint.name, "-append"]
-    result = subprocess.run(mdrun, cwd=seed_dir, capture_output=True, text=True, env=env)
-    if result.returncode:
-        raise RuntimeError(result.stdout[-4000:] + result.stderr[-4000:])
-    payload = {"stage": stage, "status": "completed", "threads": threads, "accelerator": "gpu" if use_gpu else "cpu", "resumed": resumed, "command": mdrun, "log": str(seed_dir / f"{stage}.log"), "coordinates": str(seed_dir / f"{stage}.gro"), "checkpoint": str(seed_dir / f"{stage}.cpt"), "energy": str(seed_dir / f"{stage}.edr"), "trajectory": str(seed_dir / f"{stage}.xtc")}
+    inputs = [seed_dir / f"{stage}.tpr", seed_dir / f"{stage}.mdp", seed_dir / "topol.top"]
+    if resumed:
+        # The starting checkpoint is mutable during mdrun; retain a frozen
+        # copy for provenance rather than hashing the file that mdrun updates.
+        retained_checkpoint = seed_dir / f"{stage}-resume-input-{_sha256(checkpoint)}.cpt"
+        if not retained_checkpoint.exists():
+            shutil.copyfile(checkpoint, retained_checkpoint)
+        inputs.append(retained_checkpoint)
+    receipt = campaign_runtime.run(mdrun, cwd=seed_dir, output=seed_dir/f"{stage}-native-stdout.log",
+                                   kind="molecular_dynamics", ncores=threads, input_files=inputs)
+    payload = {"stage": stage, "status": "completed", "threads": threads, "accelerator": "cpu", "resumed": resumed, "command": mdrun, "log": str(seed_dir / f"{stage}.log"), "coordinates": str(seed_dir / f"{stage}.gro"), "checkpoint": str(seed_dir / f"{stage}.cpt"), "energy": str(seed_dir / f"{stage}.edr"), "trajectory": str(seed_dir / f"{stage}.xtc")}
     path = seed_dir / f"{stage}-execution.json"
+    payload["campaign_receipt"] = receipt
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
     return payload
 
@@ -283,35 +305,110 @@ def _read_xvg(path: Path) -> np.ndarray:
     return np.asarray(rows, dtype=float)
 
 
+def _time_aligned_energy(energy: np.ndarray, time_ps: float, maximum_gap_ps: float) -> np.ndarray:
+    if (energy.ndim != 2 or energy.shape[1] not in (3,4) or len(energy) < 2
+            or not np.isfinite(energy).all() or np.any(np.diff(energy[:,0]) <= 0)):
+        raise ValueError("Expected ordered time, potential, temperature and optional volume energy columns")
+    row = energy[int(np.argmin(np.abs(energy[:,0]-time_ps)))]
+    if abs(float(row[0])-time_ps) > maximum_gap_ps:
+        raise ValueError("Trajectory frame lacks a time-aligned thermodynamic observation")
+    return row
+
+
 def analyze_production_trajectory(
     seed_dir: Path,
     gmx: Path,
     *,
     sample_interval_ps: float = 5.0,
     config: GromacsMethanolConfig | None = None,
+    campaign_runtime=None,
+    retained_energy_xvg: Path | None = None,
+    energy_receipt: dict | None = None,
+    analysis_window_ps: tuple[float,float] | None = None,
 ) -> dict:
     """Write thermodynamic, H-bond, block, autocorrelation, and candidate records."""
     import MDAnalysis as mda
 
     resolved = config or GromacsMethanolConfig()
     seed_dir = Path(seed_dir)
-    xvg = seed_dir / "production-observables.xvg"
-    _run(
-        [str(Path(gmx).resolve()), "energy", "-f", "production.edr", "-o", xvg.name],
-        seed_dir, stdin="Potential\nTemperature\n0\n",
-    )
+    replay = retained_energy_xvg is not None
+    if not replay and (campaign_runtime is None or "analysis" not in campaign_runtime.budget.allowed_kinds):
+        raise RuntimeError("Energy extraction requires shared campaign analysis accounting")
+    if not math.isfinite(sample_interval_ps) or sample_interval_ps <= 0:
+        raise ValueError("Invalid trajectory sample interval")
+    xvg = Path(retained_energy_xvg).resolve() if replay else seed_dir / "production-observables.xvg"
+    selection = seed_dir / "energy-selection.txt"
+    expected_selection = "Potential\nTemperature\nVolume\n0\n"
+    if selection.exists() and selection.read_text() != expected_selection:
+        raise RuntimeError("Retained energy selection differs")
+    selection.write_text(expected_selection)
+    sources = [seed_dir / "nvt.gro", seed_dir / "production.xtc", seed_dir / "production.edr",
+               seed_dir / "production.tpr", seed_dir / "production.mdp", seed_dir / "periodic-box.json"]
+    hashes = {str(p.resolve()): _sha256(p) for p in sources}
+    if replay:
+        if campaign_runtime is None or energy_receipt not in campaign_runtime.snapshot()["attempts"]:
+            raise ValueError("Retained energy receipt is not bound to the supplied campaign ledger")
+        if (xvg != (seed_dir/"production-observables.xvg").resolve() or not energy_receipt
+                or energy_receipt.get("status") != "process_completed"
+                or energy_receipt.get("kind") != "analysis"
+                or energy_receipt.get("command") != [str(Path(gmx).resolve()),"energy","-f","production.edr","-o",xvg.name]
+                or energy_receipt.get("input_hashes",{}).get(str((seed_dir/"production.edr").resolve())) != _sha256(seed_dir/"production.edr")
+                or any(_sha256(Path(p)) != digest for p,digest in energy_receipt["input_hashes"].items())
+                or _sha256(Path(energy_receipt["output"])) != energy_receipt.get("output_sha256")):
+            raise ValueError("Retained energy extraction receipt cannot be verified")
+    else:
+        energy_receipt = campaign_runtime.run([str(Path(gmx).resolve()), "energy", "-f", "production.edr", "-o", xvg.name],
+            cwd=seed_dir, output=seed_dir/"energy-extraction-stdout.log", kind="analysis", ncores=1,
+            input_files=[seed_dir/"production.edr"], stdin_file=selection)
+    legends = re.findall(r'^@\s+s\d+\s+legend\s+"([^"]+)"',xvg.read_text(),re.M)
+    if legends not in (["Potential","Temperature","Volume"],["Potential","Temperature"]):
+        raise ValueError("Energy output column legends differ from requested observables")
+    volume_from_edr = len(legends)==3
+    if not volume_from_edr and not re.search(r'^\s*pcoupl\s*=\s*no\s*$',(seed_dir/'production.mdp').read_text(),re.M|re.I):
+        raise ValueError("Missing energy volume is supported only for explicitly fixed-volume NVT")
     energy = _read_xvg(xvg)
+    if energy.ndim != 2 or energy.shape[1] != len(legends)+1:
+        raise ValueError("Energy values do not match column legends")
+    fixed_box = mda.Universe(str(seed_dir/'nvt.gro')).dimensions.copy()
     universe = mda.Universe(str(seed_dir / "nvt.gro"), str(seed_dir / "production.xtc"))
-    stride = max(1, round(sample_interval_ps / float(universe.trajectory.dt)))
+    if len(universe.atoms) != resolved.molecule_count * 6 or len(universe.trajectory) < 3:
+        raise ValueError("Trajectory atom count or frame count differs from liquid contract")
+    frame_dt = float(universe.trajectory.dt)
+    if not math.isfinite(frame_dt) or frame_dt <= 0:
+        raise ValueError("Invalid native trajectory time spacing")
+    stride = max(1, round(sample_interval_ps / frame_dt))
     symbols = ["H" if atom.name.startswith("H") else atom.name for atom in universe.atoms]
-    seed_match = re.search(r"seed-(\d+)$", seed_dir.name)
-    seed = int(seed_match.group(1)) if seed_match else 0
-    records, candidates = [], []
-    total_mass_kg = resolved.molecule_count * 32.04186 / 1000.0 / 6.02214076e23
-    shell_config = BulkEmbeddingConfig()
+    if symbols != ["C","O","H","H","H","H"] * resolved.molecule_count:
+        raise ValueError("Trajectory atom order differs from methanol contract")
+    seed = int(json.loads((seed_dir/"periodic-box.json").read_text())["seed"])
+    records, candidates, class_observations = [], [], []
+    total_mass_kg = resolved.molecule_count * sum(atom[3] for atom in METHANOL_ATOMS) / 1000.0 / 6.02214076e23
+    shell_config = BulkEmbeddingConfig(temperature_K=resolved.temperature_K, molecule_count=resolved.molecule_count)
+    start_time = float(universe.trajectory[0].time)
+    end_time = float(universe.trajectory[-1].time)
+    if end_time-start_time < resolved.production_ps - frame_dt*1.01:
+        raise ValueError("Native trajectory does not cover the requested production duration")
+    analysis_start,analysis_end = analysis_window_ps if analysis_window_ps is not None else (start_time,end_time)
+    if (not np.isfinite([analysis_start,analysis_end]).all() or analysis_start>=analysis_end
+            or analysis_start<start_time-1e-4 or analysis_end>end_time+1e-4):
+        raise ValueError("Analysis window must be finite and inside the retained trajectory")
     for sampled_index, ts in enumerate(universe.trajectory[::stride]):
+        if not analysis_start-1e-4 <= float(ts.time) <= analysis_end+1e-4:
+            continue
         coordinates = np.asarray(universe.atoms.positions, dtype=float).copy()
+        if (not np.isfinite(coordinates).all() or not np.isfinite(ts.dimensions).all()
+                or np.any(ts.dimensions[:3] <= 0)
+                or not np.allclose(ts.dimensions[:3],ts.dimensions[0],rtol=1e-5,atol=1e-3)
+                or not np.allclose(ts.dimensions[3:],90,atol=1e-3)):
+            raise ValueError("Expected finite coordinates in a cubic orthogonal trajectory box")
         box = float(ts.dimensions[0])
+        molecules = coordinates.reshape(resolved.molecule_count,6,3)
+        for left,right,minimum,maximum in ((0,1,1.1,1.8),(1,2,.65,1.3),
+                                            (0,3,.7,1.4),(0,4,.7,1.4),(0,5,.7,1.4)):
+            bonds = minimum_image_array(molecules[:,right]-molecules[:,left],box)
+            lengths = np.linalg.norm(bonds,axis=1)
+            if np.any(lengths<minimum) or np.any(lengths>maximum):
+                raise ValueError("Native frame does not preserve plausible methanol connectivity")
         oxygens = coordinates[1::6]
         hydroxyl_h = coordinates[2::6]
         donor_vectors = minimum_image_array(oxygens - hydroxyl_h, box)
@@ -324,35 +421,48 @@ def analyze_production_trajectory(
         hbonds = (distances <= 2.6) & (angles >= 140.0)
         np.fill_diagonal(hbonds, False)
         count = int(hbonds.sum())
+        class_counts = {}
+        for donors, acceptors in zip(hbonds.sum(axis=1),hbonds.sum(axis=0)):
+            key = f"D{int(donors)}A{int(acceptors)}"
+            class_counts[key] = class_counts.get(key,0) + 1
+        class_observations.append(class_counts)
         volume_m3 = float(np.prod(ts.dimensions[:3])) * 1.0e-30
         time_ps = float(ts.time)
-        energy_row = energy[int(np.argmin(np.abs(energy[:, 0] - time_ps)))]
+        energy_row = _time_aligned_energy(energy,time_ps,max(1e-4,resolved.observable_interval_ps*.51))
+        if volume_from_edr:
+            if not math.isclose(float(energy_row[3]),volume_m3*1e27,rel_tol=1e-4):
+                raise ValueError("Thermodynamic and trajectory volumes disagree")
+        elif not np.allclose(ts.dimensions,fixed_box,rtol=1e-5,atol=1e-3):
+            raise ValueError("NVT trajectory volume differs from its retained starting box")
         records.append({
             "time_ps": time_ps,
+            "trajectory_frame": int(ts.frame),
             "temperature_K": float(energy_row[2]),
             "density_g_cm3": total_mass_kg / volume_m3 / 1000.0,
             "potential_energy": float(energy_row[1]),
             "h_bonds_per_molecule": count / resolved.molecule_count,
         })
-        block = min(4, int(time_ps // max(resolved.production_ps / 5.0, 1.0)))
+        block = min(4, int((time_ps-analysis_start) // ((analysis_end-analysis_start) / 5.0)))
         if sampled_index % 5 == 0:
             central = (sampled_index * 37 + seed * 17) % resolved.molecule_count
             shell = extract_central_solvation_shell(
                 symbols, coordinates, central_molecule=central,
                 box_length_angstrom=box, config=shell_config,
             )
-            if shell["hydrogen_bonds"]:
-                candidates.append({
+            candidates.append({
                     "snapshot_id": f"seed-{seed}-t-{time_ps:07.1f}-mol-{central:03d}",
                     "trajectory_seed": seed, "trajectory_block": block,
                     "time_ps": time_ps, "central_molecule": central,
+                    "trajectory_frame": int(ts.frame),
                     "box_length_angstrom": box, "symbols": symbols,
                     "coordinates": coordinates.tolist(),
                     "donor_count": sum(x["donor_molecule"] == central for x in shell["hydrogen_bonds"]),
                     "acceptor_count": sum(x["acceptor_molecule"] == central for x in shell["hydrogen_bonds"]),
                     "hydrogen_bonds": shell["hydrogen_bonds"],
-                })
+            })
     blocks = []
+    if len(records) < 20:
+        raise ValueError("Insufficient sampled frames for the frozen five-block diagnostic")
     for block in range(5):
         rows = records[block * len(records) // 5:(block + 1) * len(records) // 5]
         blocks.append({"block": block, **{
@@ -368,20 +478,53 @@ def analyze_production_trajectory(
     energy_slope = float(np.polyfit(np.arange(len(potential)), potential, 1)[0])
     energy_stationary = abs(energy_slope) <= max(float(potential.std()), 1.0) / len(potential)
     statistics["potential_energy"]["linear_drift_per_sample"] = energy_slope
+    classes = sorted({key for row in class_observations for key in row})
+    class_statistics = {}
+    for key in classes:
+        fractions = [row.get(key,0)/resolved.molecule_count for row in class_observations]
+        class_statistics[key] = {"observed_fraction":float(np.mean(fractions)),
+                                  **statistical_inefficiency(fractions)}
     report = {
         "schema_version": 1, "kind": "gromacs_bulk_methanol_production_analysis",
         "seed": seed, "frames_analyzed": len(records), "sample_interval_ps": sample_interval_ps,
         "statistics": statistics, "blocks": blocks, "environment_candidates": candidates,
         "gates": {
-            "temperature": abs(statistics["temperature_K"]["mean"] - resolved.temperature_K) / resolved.temperature_K <= 0.03,
-            "density": abs(statistics["density_g_cm3"]["mean"] - 0.7866) / 0.7866 <= 0.03,
+            "temperature": abs(statistics["temperature_K"]["mean"] - resolved.temperature_K) <= 1.0,
+            "density_safety_only": 0.6 <= statistics["density_g_cm3"]["mean"] <= 1.0,
             "energy_stationarity": energy_stationary,
             "hydrogen_bonds": statistics["h_bonds_per_molecule"]["mean"] > 0.5,
+            "important_observable_ess": all(statistics[key]["effective_sample_size"] >= 5
+                for key in ("temperature_K","potential_energy","h_bonds_per_molecule")),
+            "important_class_ess": all(row["effective_sample_size"] >= 5
+                for row in class_statistics.values() if row["observed_fraction"] >= .05),
+            "temperature_blocks": max(b["temperature_K"] for b in blocks)-min(b["temperature_K"] for b in blocks) <= 1.0,
+            "hydrogen_bond_blocks": max(b["h_bonds_per_molecule"] for b in blocks)-min(b["h_bonds_per_molecule"] for b in blocks)
+                <= .2*statistics["h_bonds_per_molecule"]["mean"],
         },
     }
-    report["status"] = "validated" if all(report["gates"].values()) else "failed_closed"
+    report.update(source_hashes=hashes, observations=records,
+                  derived_energy_xvg_sha256=_sha256(xvg),
+                  retained_energy_replayed_without_native_calls=replay,
+                  volume_provenance="EDR and XTC agree" if volume_from_edr else "Fixed NVT starting GRO box and every XTC frame agree; constant volume absent from EDR",
+                  energy_extraction_receipt_sha256=hashlib.sha256(json.dumps(energy_receipt,sort_keys=True).encode()).hexdigest(),
+                  coordination_class_observations=class_observations,
+                  coordination_class_statistics=class_statistics,
+                  coordination_population_scope="All molecules in every sampled frame, including non-hydrogen-bonded classes; marginal observed fractions, not validated equilibrium weights",
+                  trajectory_start_time_ps=start_time, trajectory_end_time_ps=end_time,
+                  analysis_window_ps=[float(analysis_start),float(analysis_end)],
+                  actual_sample_interval_ps=stride*frame_dt,
+                  observable_cache_is_raw_extraction=True, equilibrium_population_validated=False,
+                  experimental_predictor_validated=False, density_experimentally_validated=False,
+                  limitations=["Density range is a safety check, not experimental density validation.",
+                               "Single-seed short sampling checks do not establish equilibrium or molecular transfer."])
+    if any(_sha256(Path(p)) != digest for p,digest in hashes.items()):
+        raise RuntimeError("Native trajectory source changed during extraction")
+    report["status"] = "sampling_checks_passed_diagnostic_only" if all(report["gates"].values()) else "failed_closed"
     path = seed_dir / "production-analysis.json"
-    path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    content=json.dumps(report, indent=2, sort_keys=True) + "\n"
+    if path.exists() and path.read_text()!=content:
+        raise RuntimeError("Refusing to overwrite different retained trajectory analysis")
+    path.write_text(content)
     report["artifact"] = str(path)
     return report
 
