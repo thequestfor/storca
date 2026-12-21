@@ -168,11 +168,11 @@ def _minima(jobs, search, native_t, report, focus):
                 reject(row, kind, "duplicate " + prior)
             else:
                 distinct.append(item)
-        return distinct
+                yield item
 
     accepted = report["minima"]
     for size, label in ((1, "monomer"), (2, "dimer")):
-        screened = optimize([r for r in search["candidates"] if r["size"] == size], "xtb", size)
+        screened = list(optimize([r for r in search["candidates"] if r["size"] == size], "xtb", size))
         allocation = select(screened, native_t, focus=focus, symbols=symbols)
         report["allocation"][label] = allocation
         chosen = allocation["selected"]
@@ -180,8 +180,9 @@ def _minima(jobs, search, native_t, report, focus):
             if row["id"] not in chosen:
                 reject(row, "allocation", "outside refinement budget")
         options = [next(r for r in screened if r["id"] == key) for key in chosen]
-        optimized = optimize(options, "opt", size)
-        for row in optimized:
+        # Verify each distinct geometry before committing to another optimization.
+        # A dissociated, duplicate or unbound candidate leaves its frequency slot free.
+        for row in optimize(options, "opt", size):
             if size == 2:
                 bound = (
                     row["energy_Eh"] - 2 * min(r["energy_Eh"] for r in accepted if r["size"] == 1)

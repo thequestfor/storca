@@ -125,9 +125,10 @@ def test_native_rrho_excludes_only_projected_zeros():
         gas_native._thermal_modes(text, np.array([0.9, 85.421]))
 
 
-def _simulate(monkeypatch, tmp_path, *, unbound=False, zero_exit=False):
+def _simulate(monkeypatch, tmp_path, *, unbound=False, zero_exit=False, two_dimers=False):
     search = plan("O")
-    search["candidates"] = search["candidates"][:2]
+    count = 3 if two_dimers else 2
+    search["candidates"] = search["candidates"][:count]
     monkeypatch.setattr(gas_workflow, "plan", lambda _: search)
     # CI may have less space and memory. These settings only apply to this toy process.
     budget = replace(gas_native.BUDGET, initial_free_bytes=1, minimum_free_bytes=1)
@@ -161,7 +162,7 @@ def _simulate(monkeypatch, tmp_path, *, unbound=False, zero_exit=False):
             else:
                 text += "THE OPTIMIZATION HAS CONVERGED"
             text += "\nORCA TERMINATED NORMALLY"
-            if not unbound and key == "D1" and native == "opt" and folder.name == "attempt-1":
+            if not (unbound or two_dimers) and (key, native, folder.name) == ("D1", "opt", "attempt-1"):
                 if zero_exit:
                     text = text.replace(
                         "ORCA TERMINATED NORMALLY", "ORCA finished by error termination in PROPERTIES"
@@ -174,6 +175,22 @@ def _simulate(monkeypatch, tmp_path, *, unbound=False, zero_exit=False):
 
     monkeypatch.setattr(SpectroscopyRuntime, "run", simulate)
     return tmp_path / "gas"
+
+
+def test_last_frequency_slot_is_used_before_optimizing_a_second_dimer(tmp_path, monkeypatch):
+    root = _simulate(monkeypatch, tmp_path, two_dimers=True)
+    monkeypatch.setitem(gas_native.KIND_CAPS, "freq", 2)
+    report, _ = gas_workflow.run_study("O", root, compute=True)
+    first, second = report["allocation"]["dimer"]["selected"]
+    assert [r["id"] for r in report["minima"]] == ["M1", first]
+    assert not (root / "jobs" / second / "opt").exists()
+    assert report["rejections"][-1]["id"] == second
+    assert "frequency budget" in report["rejections"][-1]["reason"]
+    before = (root / "ledger.json").read_bytes()
+    resumed, _ = gas_workflow.run_study("O", root, resume=True, compute=True)
+    assert before == (root / "ledger.json").read_bytes()
+    assert resumed["series"] == report["series"]
+    assert len(resumed["spending"]["reused_attempts"]) == 7
 
 
 @pytest.mark.parametrize("zero_exit", [False, True])

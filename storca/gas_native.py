@@ -437,6 +437,10 @@ class Jobs:
         else:
             if sum(a["kind"] == kind for a in state["attempts"]) >= KIND_CAPS[kind]:
                 raise Exhausted(f"{kind} budget exhausted")
+            # Always verify a retained optimization above, even when every
+            # frequency slot has since been spent. Gate only new work.
+            if kind == "opt" and sum(a["kind"] == "freq" for a in state["attempts"]) >= KIND_CAPS["freq"]:
+                raise Exhausted("No frequency budget remains to verify a new geometry")
             if not self.allow_launch:
                 raise RuntimeError(
                     f"{row['id']} {kind} incomplete. Re-run with --compute --resume to spend remaining budget."

@@ -99,6 +99,13 @@ inadmissible minima mean association remains unresolved. Check the
 [validation status](benchmarks/README.md#automatic-association-from-smiles)
 before interpreting an estimate.
 
+**What happened from SMILES alone?** For acetic acid, STORCA found a
+cyclic dimer and predicted a 64 cm⁻¹ drop in the carbonyl frequency.
+The measured assignments differ by 59 cm⁻¹. The same calculation
+overestimated the association constant by a factor of 3.8 against the
+298 K infrared estimate. A plausible spectral shift can coexist with a
+large population error. See the [native comparison](benchmarks/README.md#native-results).
+
 ## From a sample to a measurement
 
 | I want to… | Start with |
@@ -166,7 +173,7 @@ catalog labels literature reaction examples and structural analogues.
 ORCA and xTB are separate installations for native calculations. Set
 `STORCA_ORCA_BIN` and `STORCA_XTB_BIN` when needed. Check `storca doctor`.
 ORCA has its own licensing and MPI requirements. Add `'.[trajectory]'` for
-optional trajectory readers. No native campaign is needed for the vapor study.
+optional trajectory readers. The bundled literature study runs offline.
 
 `spectrum` without a phase requests a relative harmonic spectrum. A declared
 phase selects the condition-aware route. Gas concentration in mol/L permits

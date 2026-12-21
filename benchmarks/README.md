@@ -97,14 +97,14 @@ separate from the pressure experiment.
 ## Automatic association from SMILES
 
 The [frozen native protocol](association/native-protocol.json) covers acetic
-acid first and formic acid second. No fresh xTB or ORCA result is included
-in this release record. The following are **offline** checks. Reproduce them
+acid first and formic acid second. See the [native results](#native-results)
+below. The following are **offline** checks. Reproduce them
 with `python benchmarks/association/controls.py`.
 
 | Molecule | RDKit 2026.09.3 geometry check | Still to test |
 | --- | --- | --- |
-| Acetic acid | Two monomer starts, 198 rigid trials, eight retained pairs including reciprocal contacts | Whether the cyclic minimum survives, K, pressure response, C=O assignments |
-| Formic acid | Two monomer starts, 198 trials and reciprocal contacts from the same algorithm | Transfer to an independent gas measurement |
+| Acetic acid | Two monomer starts, 198 rigid trials, eight retained pairs including reciprocal contacts | Independent pressure series with replicate area errors |
+| Formic acid | Two monomer starts, 198 trials and reciprocal contacts from the same algorithm | Resolved area series matched to the same experimental conditions |
 | Methanol | One monomer start and directed or other contacts among 36 trials | Soft modes, weak binding and missing oligomers |
 | Ethanol | Two conformer starts, 108 trials, mixed conformer pairs | Changes in conformer weights on association |
 | Ethane | Surface contacts without an inferred hydrogen bond | Binding or unresolved search, never automatic zero population |
@@ -147,6 +147,96 @@ extreme qualifies. The best worst-case C/D score selects 0.1 and 0.3 Torr.
 Under D the weakest area is now 0.406 cm⁻¹ and log sensitivity falls from
 0.359 to 0.103. These are hypothetical measurement limits. Confirm resolution,
 saturation, pressure calibration and correlated errors before choosing a cell.
+
+### Native results
+
+The paired test used RDKit 2026.09.3, GFN2-xTB 6.7.1 and ORCA 6.1.0 on
+macOS arm64. Both SMILES went through the [same search and validation](../METHODS.md).
+The references were available during development. Only the scorer used
+their answers. The two acids share a binding motif, so transfer within
+this pair says little about alcohols or other functional groups.
+
+**Acetic acid.** Three of eight xTB starts reached the same cyclic
+structure. The r²SCAN-3c minimum retained two O–H···O contacts with
+H···O distances of 1.63 Å. All 42 internal modes were positive, the
+lowest at 54.3 cm⁻¹. Electronic binding was −72.76 kJ/mol relative to two
+isolated lowest monomers. With both monomer conformers and this one
+verified dimer, ΔG° at 1 atm was −21.33 kJ/mol at 298 K and −14.67 at
+340 K. A singly hydrogen-bonded pair optimized 51.33 kJ/mol above the
+ring. No frequency slot remained for it. It contributes no weight to this
+conditional prediction and remains unverified.
+
+At the [static-cell reference](association/SOURCES.md) of 750 Torr and
+298 K, the automatic K° was **5,408** against **1,419 ± 540** from IR.
+The signed ln K error was +1.338 and the absolute ΔG° error was 3.31 kJ/mol.
+The supplied C and D models above both had smaller errors. Harmonic C=O
+frequencies of 1813.54 and 1749.46 cm⁻¹ exceeded the assigned fundamentals
+by 21.54 and 16.46 cm⁻¹. The predicted splitting was 64.08 cm⁻¹, 5.08 cm⁻¹
+above the observed 59. The two projections onto the monomer carbonyl
+mode each carried about 0.486 squared overlap.
+
+At 0.1 Torr the paired fraction of acetic acid units fell from 49.26% at
+298 K to 4.41% at 340 K. The dimer share of the harmonic O–H area fell
+from 97.00% to 60.55%. The area can be large because the intense dimer
+mode carries about 3,640 km/mol per pair against 54.7 km/mol for the main
+monomer. Neither the coupled O–H envelope nor measured absolute areas
+have been validated. Using the same hypothetical limits as the feasibility
+test, the automatic 298 K C=O calculation also chooses 0.1 and 0.3 Torr.
+
+The prespecified 100 cm⁻¹ soft-mode entropy scenario moves the acetic acid
+K° to 1,620 (750 Torr, 298 K) and the 0.1 Torr paired fraction to 26.75%.
+Its closer agreement does not identify the source of the original error.
+The primary score retains harmonic thermochemistry.
+
+An exploratory check against the [vapor NMR fit](https://pmc.ncbi.nlm.nih.gov/articles/PMC7248931/)
+shows why. At 298.15 K, ensemble-weighted ΔH° was −68.71 kJ/mol and
+ΔS° = (ΔH° − ΔG°)/T was −159.0 J/(mol K), compared with the fit's
+−64.35 kJ/mol and −153.1 J/(mol K). The soft-mode scenario left ΔH°
+close to −68.71 and moved ΔS° to −169.0 J/(mol K). A larger entropy
+penalty can compensate for overly favorable enthalpy. This comparison
+uses local model values against a joint fit across four temperatures.
+It cannot isolate the electronic energy error.
+
+**Formic acid.** Two monomers and two dimers passed. The cyclic and singly
+hydrogen-bonded minima bound electronically by −69.78 and −24.70 kJ/mol.
+The latter contributed about two parts per million of the calculated
+dimer population at 298 K. Its mirror classification was ambiguous.
+The paired fraction of formic acid units at 0.1 Torr fell from 20.19%
+at 298 K to 1.10% at 340 K.
+
+Reweighting the same minima at the [experimental 296 K](association/SOURCES.md#formic-acid-transfer-check)
+gave pM²/pD = **78.37 Pa** versus **361 ± 45 Pa**. The corresponding
+formation constant at 1 atm was 1,293 versus 281, an overestimate by
+4.61×. The signed ln K error was +1.527 and the absolute ΔG° error was
+3.76 kJ/mol. With soft-mode entropy the predicted dissociation quantity
+was 113.94 Pa, still a 3.17× overestimate of association. The result
+argues against treating the closer acetic acid scenario as a general fix.
+
+**Numerical and selection checks.** All 28 temperature and pressure points
+closed mass balance and log mass action to within 2 × 10⁻¹⁵. Converting
+back from monomer-equivalent loading reproduced species pressure to
+within 10⁻¹⁵ relative error. For the seven admitted minima, native and
+independently reconstructed H, G and zero point energy agreed within
+0.001 kJ/mol at the native symmetry numbers. The screen and energy-only
+rule selected the same two dimers for both acids. Diversity alone differed
+for formic acid. The unselected structures lack comparable quantum
+calculations, so there is no demonstrated native ranking advantage here.
+
+**Recovery and cost.** The first acetic acid frequency input used a zero
+cutoff. ORCA counted six projected zeros as thermal vibrations, wrote
+nonfinite energies and reported a properties error despite a zero process
+exit status. Four valid earlier jobs were reused. Changing only the
+cutoff to 1 cm⁻¹ reproduced the identical Hessian and gave exactly 18
+internal thermal modes for that monomer. The failed job stayed charged.
+The second dimer optimization cost 585 s out of 1,147 s. The scheduler
+now checks each selected structure before spending on another when the
+remaining frequency budget could run out. Historical costs are retained.
+Both studies spent 10 xTB jobs, four optimizations and four frequency
+attempts each on one core. Formic acid took 345 s without a failed call.
+Combined measured time was 1,491.43 native seconds, with 426 MiB peak
+sampled process-tree memory. No production rate or liquid inference follows.
+The [calculation code](https://github.com/thequestfor/storca/tree/cdec5dc0e2b35ab56978bcfb316a13b712d86e2a)
+includes the corrected frequency input and predates the scheduling change.
 
 ### Native execution and scoring
 

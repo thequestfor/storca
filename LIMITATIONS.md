@@ -79,7 +79,11 @@ The product computes vibrational IR. Raman and NMR links from source records are
   assignment errors, hindered motions, dispersion and basis errors can
   dominate. The energy, intensity, entropy and omission scenarios are
   sensitivity tests. No coverage probability or calibrated interval is known.
-  A successful optimization alone never supplies a population.
+  A successful optimization alone never supplies a population. The paired
+  acid benchmark shows a material population error even when the cyclic
+  geometry is recovered. The harmonic model can be especially sensitive to
+  how the entropy of low-frequency internal motions is treated. A mode at
+  or below the native thermal cutoff (1 cm⁻¹) prevents admission.
 - Planning and recovery tests include deterministic and synthetic inputs.
   See the [benchmark record](benchmarks/README.md#automatic-association-from-smiles)
   for actual execution status. No silent fallback to a reference model.

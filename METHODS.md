@@ -159,6 +159,14 @@ killed owner with an outstanding reservation requires inspection before any
 further work. Jobs are serial within a locked campaign. Keep separate studies
 serial on memory-limited machines.
 
+An explicit ORCA error termination can accompany a zero process exit code.
+The ledger preserves that process result. The report counts the failed
+calculation separately and a retry uses a new charged slot. An ordinary
+reader failure or a changed receipt cannot trigger this retry. Check the
+frequency of each admitted candidate before optimizing the next. When the
+frequency allowance is spent, skip new optimizations. On replay, still
+verify all existing optimization records and retain their costs.
+
 ## Perturbations and experiment design
 
 - `ir-change` subtracts on the union of both traces' knots inside a

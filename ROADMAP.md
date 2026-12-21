@@ -13,9 +13,8 @@ and [benchmarks](benchmarks/README.md) for scores.
 ## Evidence today
 
 A calculation can pass a numerical check while its physical interpretation
-remains unresolved. Native demonstrations below refer to previously retained
-calculations. No external chemistry run is required to replay the public
-pressure experiment.
+remains unresolved. The paired acid study used fresh xTB and ORCA jobs.
+The published-input pressure experiment still runs offline.
 
 | Component | Access and verification | Remaining scientific limit |
 | --- | --- | --- |
@@ -24,7 +23,7 @@ pressure experiment.
 | Clusters and transfer | Eligible liquid `spectrum` runs use small hydrogen-bonded clusters, restrained xTB sampling, mode-based selection, adaptive acquisition and frequency-transfer checks | Conditional sampling and chemical domain. No equilibrium liquid claim |
 | Mode identity and convergence | Internal coordinates for equal-size systems, local X–H matching across sizes, overlap, center, width and new-class checks. Numerical tests | Mixed and degenerate modes, fingerprint transfer, convergence across independent ensembles |
 | Bulk sampling and embedding | Research modules for GROMACS, shell extraction, point charges and local finite differences. Native methanol diagnostics. Separate from routine prediction | Temperature and sampling checks failed. No admissible bulk weights |
-| Automatic vapor association | `predict --plan`, `--compute` and `--resume`. RDKit poses, synthetic process recovery, retained monomer checks, mirror sensitivity and conditional IR products | Native end-to-end test and transfer remain open. [Plan and controls](benchmarks/README.md#automatic-association-from-smiles) |
+| Automatic vapor association | `predict --plan`, `--compute` and `--resume`. Two acids, seven verified minima, pressure and temperature series, conditional IR and charged recovery | [Native results](benchmarks/README.md#native-results) overestimate association by 3.81× and 4.61×. One optimized acetic acid pair lacks a frequency check. Transfer beyond acids remains open |
 | Vapor populations and absorption | `predict` and `infer-association`, conservation and inverse checks, published thermochemical and harmonic inputs, retrospective IR comparison | Experimental pressure response, other species and absolute areas remain unverified |
 | Solvent and mass perturbations | `spectrum --cpcm` plan and input tests. `isotope` analytic check and retained native parent replay | Fresh solvent runs, matched standards, isotope-dependent populations and anharmonicity |
 | Physical optics | `ir-render`, gas `spectrum` and pressure scenarios. Area conservation, transmission, Fresnel and saturation controls. Retained gas data replay | Absolute molecular response, actual instrument line spread and independent optical standards |
@@ -53,13 +52,17 @@ pressure experiment.
 
 ## Next scientific decisions, in order
 
-1. **Test the frozen SMILES prediction.** Execute the [paired gas protocol](benchmarks/association/native-protocol.json)
-   within one serial allocation. Preserve spending and unsuccessful evidence.
-   Check reciprocal contacts after optimization, projected modes, Gibbs
-   energy closure, pressure and loading conservation and mode assignments.
-   Score acetic acid separately from formic acid without fitting. Keep
-   missing or ambiguous results unresolved. Only then decide whether to
-   expand the search to gas methanol and ethanol.
+1. **Separate binding energy error from entropy error.** Keep the
+   [paired gas protocol](benchmarks/association/native-protocol.json)
+   and both primary scores frozen. The entropy scenario reduces the
+   formation error to 1.14× for acetic acid and 3.17× for formic acid.
+   First compare calculated enthalpy and entropy separately against
+   independent temperature series. Then design an equal-geometry test
+   of improved relative electronic energies across all admitted minima,
+   holding thermal terms fixed. Test low-frequency torsions separately.
+   Require improvement on independent compounds and temperatures before
+   changing defaults. An agreement caused by cancelling errors will not
+   establish transfer to gas methanol or ethanol.
 2. **Test the pressure law.** Obtain the replicated, unsaturated carbonyl series
    described in the [benchmark](benchmarks/README.md#what-measurement-would-matter).
    Verify the dynamic range before selecting pressures. Predict an interior
@@ -97,7 +100,10 @@ pressure experiment.
 
 ## Compute boundary
 
-No native calculation is needed for step 1. The next optional solvent
+The paired acid budget is spent. Reweighting retained minima and
+comparing with independent thermodynamic data require no new native jobs.
+Further electronic or torsional calculations need a separate budget.
+The next optional solvent
 engineering check is a single ethanol seed. Preview without running ORCA.
 
 ```sh
