@@ -1,5 +1,125 @@
 # STORCA
 
+**Explore molecular structure, predict infrared spectra, and investigate how molecules change over time.**
+
+[Quick start](#quick-start) · [Spectroscopy](#ir-spectrum-prediction) · [Stability](#rmg-stability-screen) · [Methods](METHODS.md) · [Limitations](LIMITATIONS.md)
+
+STORCA is a command-line toolkit for computational chemistry. Start with a
+SMILES string or an XYZ file. Build a molecular record, calculate how different
+conformers contribute to an infrared spectrum, or test a proposed degradation
+pathway. Each calculation gets its own folder so you can inspect the structures,
+inputs and results behind a prediction.
+
+> [!TIP]
+> **Here for condition-aware IR?** The [spectroscopy toolbox](https://github.com/thequestfor/storca/tree/codex/storca-toolbox)
+> has a separate installation guide and a vapor association example you can
+> run without a quantum chemistry installation. This page covers the combined
+> research codebase.
+
+## Choose a starting point
+
+| Question | Workflow | What you get |
+| --- | --- | --- |
+| What does this SMILES represent? | [Describe a molecule](#molecule-description) | Formula, descriptors, functional groups and optional PubChem lookup |
+| What does the molecule look like? | [Build a structure](#molecule-records) | A 2D drawing, a starting 3D geometry and a JSON record |
+| Which vibrations contribute to the IR spectrum? | [Predict a spectrum](#ir-spectrum-prediction) | A weighted spectrum and results for individual conformers |
+| How well does the calculation match a reference? | [Benchmark a spectrum](#spectrum-benchmarking) | Comparisons with reference traces and band positions |
+| How does stability change with conditions? | [Run a condition ladder](#condition-ladder) | Results for the conditions tested and any unresolved steps |
+| Which reactions control the prediction? | [Verify reaction paths](#default-flux-guided-route-verification) | Evidence for individual routes and their effect on the kinetic model |
+
+## Quick start
+
+From a checkout of this branch, use Python 3.10 or newer. These commands
+set up a virtual environment on macOS or Linux and check which tools are available.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[chemistry]'
+storca doctor
+```
+
+### Try ethanol offline
+
+After installation, these two commands need no network access or external
+chemistry programs.
+
+```sh
+storca describe --smiles CCO --json-output ethanol-description.json
+storca structure --smiles CCO --name ethanol
+```
+
+The first command prints a molecular summary and saves it as JSON. Here
+are a few lines from the ethanol example.
+
+```text
+Canonical SMILES: CCO
+Formula: C2H6O
+Molar mass: 46.069 g/mol
+Exact mass: 46.041865 Da
+```
+
+The second command writes `structure.png`, `initial.xyz` and `molecule.json`
+under `runs/ethanol-<timestamp>/`. You can open the XYZ in a molecular viewer.
+It gives the optimizer a starting point.
+
+### Run a quantum calculation
+
+Install ORCA separately for geometry optimization and vibrational frequencies.
+Other workflows use additional programs, including xTB for conformer searches
+and RMG and Arkane for chemical kinetics.
+
+`doctor` checks whether ORCA, xTB, Open Babel, RMG, RDKit, and the Python Open
+Babel binding are discoverable in the active environment. On Debian/Ubuntu,
+`/usr/bin/orca` may be the unrelated GNOME screen reader; it is not the ORCA
+quantum-chemistry program. Obtain ORCA from FACCTs, then set
+`STORCA_ORCA_BIN` to its executable path.
+
+Try the included water geometry or supply your own XYZ file.
+
+```bash
+storca run examples/water.xyz
+```
+
+You can also start from SMILES with the `chemistry` extra installed above.
+
+```bash
+storca run --smiles CCO --name ethanol
+```
+
+Outputs are placed under `runs/<name>-<timestamp>/` and include the input
+geometry, ORCA inputs/outputs, optimized geometry, and `metadata.json`.
+
+## Scope
+
+The spectrum workflow combines calculated vibrations from verified molecular
+geometries. The gas-phase stability workflow uses RMG to propose reactions,
+prioritizes routes by flux, checks paths with ORCA and uses Arkane to calculate
+rates for eligible reactions. STORCA then runs the updated kinetic model.
+
+> [!IMPORTANT]
+> A search that finds no verified pathway leaves the chemistry unresolved.
+> A lifetime estimate depends on the reactions included, the environment
+> and the rate models. See [methods](METHODS.md) and [limitations](LIMITATIONS.md)
+> before using the results to plan an experiment.
+
+Use `storca --help` to explore the supported commands. The archived
+`typerint.py` prototype and Multiwfn are outside this workflow.
+
+The staged plan for advancing from harmonic calculations to condition-matched
+experimental-spectrum predictions is documented in [ROADMAP.md](ROADMAP.md).
+The stability and chemical-fate program has its own
+[scientific roadmap](STABILITY_ROADMAP.md),
+[requirement catalog](docs/stability/REQUIREMENTS.md),
+[traceability matrix](docs/stability/TRACEABILITY.md), and
+[definition of a supported lane](docs/stability/DEFINITION_OF_SUPPORTED.md).
+The machine-readable roadmap manifest is retained at
+[`benchmarks/stability/milestones.json`](benchmarks/stability/milestones.json)
+and is checked against the runtime lane registry by the test suite.
+
+<details>
+<summary><strong>Research notes</strong> · liquid spectroscopy and local molecular environments</summary>
+
 ### Gated direct-local-DFT and bulk-liquid development
 
 The O--H environment workflow now has three fail-closed implementation levels:
@@ -34,71 +154,7 @@ request before launching ORCA.  At four gradients per bond, nine new bonds cost
 36 invocations, not 24; a 24-invocation hard cap therefore fails closed unless
 the retained representative manifest contains at most six uncached bonds.
 
-STORCA is a small, reproducible workflow for ORCA geometry optimizations and
-vibrational frequency calculations. Each calculation writes to its own run
-directory rather than cluttering the repository root.
-
-The staged plan for advancing from harmonic calculations to condition-matched
-experimental-spectrum predictions is documented in [ROADMAP.md](ROADMAP.md).
-The stability and chemical-fate program has its own
-[scientific roadmap](STABILITY_ROADMAP.md),
-[requirement catalog](docs/stability/REQUIREMENTS.md),
-[traceability matrix](docs/stability/TRACEABILITY.md), and
-[definition of a supported lane](docs/stability/DEFINITION_OF_SUPPORTED.md).
-The machine-readable roadmap manifest is retained at
-[`benchmarks/stability/milestones.json`](benchmarks/stability/milestones.json)
-and is checked against the runtime lane registry by the test suite.
-
-## Quick start
-
-Create an isolated Python environment, install the package, then check
-prerequisites:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e '.[chemistry]'
-storca doctor
-```
-
-`doctor` checks whether ORCA, xTB, Open Babel, RMG, RDKit, and the Python Open
-Babel binding are discoverable in the active environment. On Debian/Ubuntu,
-`/usr/bin/orca` may be the unrelated GNOME screen reader; it is not the ORCA
-quantum-chemistry program. Obtain ORCA from FACCTs, then set
-`STORCA_ORCA_BIN` to its executable path.
-
-For a machine-specific ORCA location, set `STORCA_ORCA_BIN` to the executable
-path instead of changing project code.
-
-Run from an XYZ geometry:
-
-```bash
-storca run ethanol.xyz --charge 0 --multiplicity 1 --cores 4
-```
-
-Try the included small geometry with `storca run examples/water.xyz`.
-
-Or generate an initial geometry from SMILES (requires the `chemistry` extra):
-
-```bash
-python -m pip install -e '.[chemistry]'
-storca run --smiles CCO --name ethanol
-```
-
-Outputs are placed under `runs/<name>-<timestamp>/` and include the input
-geometry, ORCA inputs/outputs, optimized geometry, and `metadata.json`.
-
-## Scope
-
-The core molecular workflow is ORCA optimization followed by a frequency
-calculation. The stability suite additionally couples bounded homogeneous-gas
-RMG models to default, flux-guided ORCA path verification, Arkane kinetics, and
-full repaired-model propagation under an immutable condition contract.
-`typerint.py` is archived prototype code and is not a supported interface.
-Use `storca --help`; Multiwfn is not used anywhere in the supported path.
-
-See [METHODS.md](METHODS.md) and [LIMITATIONS.md](LIMITATIONS.md) before using
-the results for scientific decisions.
+</details>
 
 ## Molecule records
 
@@ -165,9 +221,7 @@ storca describe --smiles CCO --json-output ethanol-description.json
 This reports canonical structure identifiers, formula, mass, structural counts,
 RDKit descriptors, detected functional-group patterns, and a generated
 description. The JSON identifies all values as local RDKit-derived descriptors;
-it does not claim they are measured properties. See
-[LEGACY_INVENTORY.md](LEGACY_INVENTORY.md) for the migration status of older
-utilities.
+it does not claim they are measured properties.
 
 To intentionally obtain identifiers, names, database properties, and synonyms
 from PubChem, use the separate networked command:
@@ -200,6 +254,9 @@ mutate its sample or measurement settings in place; create a new run for a
 different measurement contract.
 
 ## Spectrum benchmarking
+
+<details>
+<summary>Compare a calculated trace with numerical reference data</summary>
 
 Compare against a numerical two-column reference CSV (wavenumber plus the same
 intensity convention as the calculated CSV), recording measurement conditions:
@@ -244,7 +301,12 @@ They are not recommended as replacements for the default yet. Their scale
 factors and performance must be accepted from a diverse benchmark set before a
 project default changes.
 
+</details>
+
 ### Held-out scale calibration
+
+<details>
+<summary>Evaluate frequency scaling on a separate test set</summary>
 
 `calibrate-ir-scale` reuses completed ORCA frequency outputs; it does not run
 ORCA or overwrite a run. Provide disjoint training and holdout benchmark IDs:
@@ -266,7 +328,12 @@ current heterogeneous references remain `development_unassigned`; they cannot
 support a locked held-out claim until condition-complete partitions are
 declared before calibration.
 
+</details>
+
 ## Practical IR display
+
+<details>
+<summary>Choose display settings for calculated spectra</summary>
 
 The normal `spectrum` command preserves the raw, conformer-weighted harmonic
 calculation. Add `--spectrum-model practical` to create a second, explicitly
@@ -286,7 +353,12 @@ calibration—not a solvent, crystal, or
 first-principles linewidth calculation—and will be retained only when they
 improve held-out benchmarks.
 
+</details>
+
 ## Calculation-first experimental FTIR
+
+<details>
+<summary>Configure a sample, instrument response and calculation budget</summary>
 
 Use the experimental model when the desired output is a simulated measurement
 rather than a uniformly broadened harmonic trace:
@@ -506,7 +578,12 @@ lifetimes, crystal packing, VPT2, and larger-cluster convergence remain
 unimplemented. Their absence is recorded rather than hidden by a large
 empirical FWHM.
 
+</details>
+
 ## RMG stability screen
+
+<details>
+<summary>Prepare a campaign, run a gas-phase screen and inspect the results</summary>
 
 The current implementation status and dependency-ordered expansion plan are
 tracked in [STABILITY_ROADMAP.md](STABILITY_ROADMAP.md). Registration, software
@@ -627,7 +704,12 @@ controlled comparison, override that cap with
 `--rmg-maximum-heavy-atoms NUMBER`; the selected value and its source are
 retained in the report.
 
+</details>
+
 ### Optional independent graph/xTB discovery
+
+<details>
+<summary>Explore candidate reactions outside the RMG search</summary>
 
 The default discovery execution remains RMG-only unless xTB is requested, but
 it no longer bypasses mechanism-coverage accounting: a completed RMG model is
@@ -736,7 +818,12 @@ scientific-policy attempt; they are never reported as chemical scan failures.
 This is route- and NEB-level continuation, not yet a general
 restart from every Arkane or repaired-RMG interruption point.
 
+</details>
+
 ### Condition ladder
+
+<details>
+<summary>Explore a series of conditions and interpret unresolved steps</summary>
 
 The ordered ladder runs a low-pressure RMG gas surrogate, dark dry nitrogen,
 dark dry air, dark humid air, dry-air sunlight, and humid-air sunlight. The
@@ -777,7 +864,12 @@ assembly, endpoint screens, candidates, NEB/TS/frequency/IRC evidence, Arkane
 rates, repaired libraries, and propagation. Missing partner electronic states,
 backend failure, or truncation remain explicit evidence gaps.
 
+</details>
+
 ### Stability lane contracts
+
+<details>
+<summary>Check which environments and observables each workflow supports</summary>
 
 Every default ladder rung now carries an immutable lane definition,
 environment identity, runtime admission decision, and standardized lane-result
@@ -801,7 +893,12 @@ electrochemical entries remain `declared_only`. Moving a lane to
 `observable_supported` requires an implemented propagation chain and a
 lane-specific validation profile, not merely an installed program or keyword.
 
+</details>
+
 ### Verified-input implicit-solution lane
+
+<details>
+<summary>Check the solvent model, required evidence and supported conditions</summary>
 
 `solution-neutral-implicit-v1` supports dark, neutral, homogeneous,
 constant-volume solution kinetics only when every retained reaction is an
@@ -881,7 +978,12 @@ new temperature/recipe/conformer-policy credit; explicitly supplied networks
 remain labeled imports. This implementation is software-tested, not yet a
 real conformer-rate accuracy demonstration.
 
+</details>
+
 ### Verified-input solution mass-action lane
+
+<details>
+<summary>Propagate supplied solution kinetics</summary>
 
 `solution-neutral-implicit-mass-action-v1` accepts a distinct evidence schema
 for dark, neutral, constant-volume CPCM/SMD solution with ideal molar
@@ -900,7 +1002,12 @@ as a chemical-system component. The lane does not perform solution discovery,
 speciation, pH/activity correction, explicit solvent chemistry, or transport;
 those cases remain outside applicability.
 
+</details>
+
 ### Observable-conditioned solution verification session
+
+<details>
+<summary>Choose which solution reactions to verify for a particular prediction</summary>
 
 Several retained native, resolved RMG, graph/xTB, or user candidates can be
 allocated through one append-only session:
@@ -1059,7 +1166,12 @@ turns the retained first-order photolysis rate into a validated local RMG
 library and only uses the coupled RMG target-loss profile to report a sunlight
 `t95`; a standalone absorption integral cannot end the ladder.
 
+</details>
+
 ### Default flux-guided route verification
+
+<details>
+<summary>Trace a reaction through path verification, rate calculation and model updates</summary>
 
 When a completed RMG model predicts target loss, STORCA ranks reactions by
 quantitative target-destruction flux. If a controlling reaction consumes a
@@ -1170,6 +1282,8 @@ at the intended rate, reranks the repaired flux, and repeats until the `t95` is
 robust to remaining routes or verification fails closed. It does not obtain a
 final lifetime by merely rescaling the original profile.
 
+</details>
+
 ### Comparing RMG releases
 
 RMG 4 is installed separately as `rmg4_env` (RMG-Py 4.0.0); the existing
@@ -1187,6 +1301,9 @@ comparison of two bounded models, not an accuracy ranking; inspect any
 mechanism difference before adopting one version as the new production default.
 
 ### TD-DFT photostability screen
+
+<details>
+<summary>Screen electronic transitions and interpret the limits of a light-exposure estimate</summary>
 
 Use ORCA TD-DFT to screen for bright vertical transitions in the default
 280–800 nm solar window:
@@ -1313,7 +1430,12 @@ retained as an unvalidated central screening model. In both cases, a nonzero-
 flux rate needs uncertainty covering `total_rate_model` or all named model
 components before the stability observable can converge.
 
+</details>
+
 ### Decomposition explanations and animations
+
+<details>
+<summary>Inspect a proposed decomposition route and export its geometry frames</summary>
 
 Create a route explanation from a completed ladder, stability screen, or
 computational-light result:
@@ -1352,6 +1474,8 @@ A ground-state dissociation scan is not an excited-state trajectory. In
 particular, computational-light route animations show the selected chemical
 coordinate on the declared ground-state spin surface, not fluorescence,
 internal conversion, intersystem crossing, or nonadiabatic photodynamics.
+
+</details>
 
 ## Persistence benchmark foundation
 
